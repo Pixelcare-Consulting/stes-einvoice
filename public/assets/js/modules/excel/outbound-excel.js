@@ -84,12 +84,20 @@ class InvoiceTableManager {
         this.currentRequest = null;
         this.requestQueue = [];
         this.isRequestInProgress = false;
-        this.requestTimeout = 60000; // 60 seconds timeout
+        // Keep >= server HTTP_REQUEST_TIMEOUT_MS; list-all reads many workbooks from network paths
+        this.requestTimeout = parseInt(window.OUTBOUND_LIST_TIMEOUT_MS, 10) || 900000;
         this.maxRetries = 3;
         this.retryDelay = 2000; // 2 seconds
         this.lastRequestTime = 0;
         this.requestDebounceDelay = 200; // 200ms debounce
         this.isDataSourceSwitching = false; // Flag to track data source switching
+        this.loadingLongWaitInterval = null;
+        this._longWaitHintsStarted = false;
+        this.currentListAbort = null;
+        this._listAllTimingInterval = null;
+        this._listAllStreamT0 = null;
+        /** True while loading overlay uses real list-all stream percentages (ETA is meaningful). */
+        this._listAllStreamMode = false;
 
         // Reset DataTables request flags to ensure they're in a clean state
         window._dataTablesRequestInProgress = false;
@@ -120,7 +128,10 @@ class InvoiceTableManager {
 
             let oldComplete = options.complete;
             options.complete = (jqXHR, textStatus) => {
-                this.hideLoadingBackdrop();
+                // After timeout/error/abort, force-remove backdrop so the portal never stays blocked
+                // while the server may still be working (jQuery has already given up on this XHR).
+                const unlockImmediately = textStatus !== 'success';
+                this.hideLoadingBackdrop(unlockImmediately);
 
                 // Clear current request reference
                 if (this.currentRequest === jqXHR) {
@@ -145,9 +156,15 @@ class InvoiceTableManager {
         this.setupPageUnloadHandler();
     }
 
-    showLoadingBackdrop(message = 'Loading and Preparing Your Excel Files') {
+    showLoadingBackdrop(message = 'Loading and Preparing Your Excel Files, Loading Only The First Time, Then Refreshing The Page Will Load The Full List', options = {}) {
+        const streamProgress = Boolean(options.streamProgress);
         // Remove any existing backdrop
         $('#loadingBackdrop').remove();
+        this._longWaitHintsStarted = false;
+        if (this.loadingLongWaitInterval) {
+            clearInterval(this.loadingLongWaitInterval);
+            this.loadingLongWaitInterval = null;
+        }
 
         // Create and append new backdrop with enhanced UI
         const backdrop = `
@@ -234,8 +251,8 @@ class InvoiceTableManager {
                                 <span class="excel-progress-percentage" id="excelLoadingProgressPercentage">0%</span>
                             </div>
                             <div class="excel-document-count">
-                                <i class="bi bi-files"></i>
-                                <span id="excelLoadingProcessedCount">0/0</span> documents
+                                <i class="bi bi-clock-history"></i>
+                                <span id="excelLoadingTiming" class="text-muted small">Elapsed 0s · Est. left —</span>
                             </div>
                         </div>
                         <div class="excel-progress">
@@ -268,8 +285,322 @@ class InvoiceTableManager {
         $('body').append(backdrop);
         $('#loadingBackdrop').fadeIn(300);
 
-        // Start animation sequence
-        this.startLoadingAnimation();
+        this._listAllStreamMode = streamProgress;
+        this.startListAllTimingTicker();
+
+        if (streamProgress) {
+            this.applyListAllStreamProgress({
+                phase: 'connect',
+                percent: 4,
+                message: 'Connecting — server will report live scan progress…'
+            });
+        } else {
+            this.startLoadingAnimation();
+        }
+    }
+
+    formatDurationSeconds(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        if (s < 60) {
+            return `${s}s`;
+        }
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return `${m}m ${r}s`;
+    }
+
+    /**
+     * Elapsed + rough ETA from server-reported percent (linear; scan speed is not uniform).
+     */
+    refreshListAllTimingDisplay(percent) {
+        if (!$('#excelLoadingTiming').length) {
+            return;
+        }
+        const t0 = this._listAllStreamT0;
+        if (!t0) {
+            $('#excelLoadingTiming').text('Elapsed — · Est. left —');
+            return;
+        }
+        const elapsedSec = (Date.now() - t0) / 1000;
+        let etaText = '—';
+        if (this._listAllStreamMode) {
+            let pct = typeof percent === 'number' && !Number.isNaN(percent)
+                ? percent
+                : parseFloat($('#excelLoadingProgressBar').attr('aria-valuenow'));
+            pct = Number.isFinite(pct) ? pct : 0;
+            if (pct >= 99.5) {
+                etaText = 'finishing…';
+            } else if (pct > 3 && elapsedSec > 1.5) {
+                const totalEst = elapsedSec / (pct / 100);
+                const rem = Math.max(0, totalEst - elapsedSec);
+                etaText = `~${this.formatDurationSeconds(rem)}`;
+            }
+        }
+        $('#excelLoadingTiming').text(`Elapsed ${this.formatDurationSeconds(elapsedSec)} · Est. left ${etaText}`);
+    }
+
+    startListAllTimingTicker() {
+        if (this._listAllTimingInterval) {
+            clearInterval(this._listAllTimingInterval);
+            this._listAllTimingInterval = null;
+        }
+        this._listAllStreamT0 = Date.now();
+        this.refreshListAllTimingDisplay(null);
+        this._listAllTimingInterval = setInterval(() => {
+            if (!$('#loadingBackdrop').length) {
+                clearInterval(this._listAllTimingInterval);
+                this._listAllTimingInterval = null;
+                return;
+            }
+            const pct = parseFloat($('#excelLoadingProgressBar').attr('aria-valuenow'));
+            this.refreshListAllTimingDisplay(Number.isFinite(pct) ? pct : null);
+        }, 1000);
+    }
+
+    /**
+     * Update loading overlay from NDJSON progress lines (list-all?stream=true).
+     */
+    applyListAllStreamProgress(msg) {
+        if (!$('#loadingBackdrop').length || !msg) {
+            return;
+        }
+        const pct = typeof msg.percent === 'number' ? Math.max(0, Math.min(100, msg.percent)) : null;
+        const label = typeof msg.message === 'string' ? msg.message : '';
+        if (pct !== null) {
+            $('#excelLoadingProgressBar').css('width', `${pct}%`);
+            $('#excelLoadingProgressBar').attr('aria-valuenow', pct);
+            $('#excelLoadingProgressPercentage').text(`${Math.round(pct)}%`);
+        }
+        $('#excelLoadingStatusMessage').html(`
+            <div class="excel-status-icon">
+                <i class="bi bi-arrow-repeat excel-spin"></i>
+            </div>
+            <span class="excel-status-text">${label || 'Working…'}</span>`);
+        this.refreshListAllTimingDisplay(pct);
+        $('.excel-step-item').removeClass('excel-active');
+        const ph = msg.phase || '';
+        if (ph === 'prepare' || ph === 'connect' || ph === 'cache') {
+            $('#excelLoadingStep1').addClass('excel-active');
+        } else if (ph === 'scan') {
+            $('#excelLoadingStep2').addClass('excel-active');
+        } else if (ph === 'merge' || ph === 'final') {
+            $('#excelLoadingStep3').addClass('excel-active');
+        } else {
+            $('#excelLoadingStep3').addClass('excel-active');
+        }
+    }
+
+    /**
+     * Fetch GET /list-all with ?stream=true; yields progress callbacks; resolves to API body (without type).
+     */
+    async fetchListAllNdjsonStream(dtData, onProgress) {
+        const params = new URLSearchParams();
+        let forceRefresh = sessionStorage.getItem('forceRefreshOutboundTable') === 'true';
+        let manualRefresh = sessionStorage.getItem('manualRefreshOutboundTable') === 'true';
+        if (forceRefresh) {
+            sessionStorage.removeItem('forceRefreshOutboundTable');
+            dataCache.invalidateCache();
+        }
+        if (manualRefresh) {
+            sessionStorage.removeItem('manualRefreshOutboundTable');
+            dataCache.invalidateCache();
+        }
+        params.set('stream', 'true');
+        if (forceRefresh) params.set('forceRefresh', 'true');
+        if (manualRefresh) params.set('manualRefresh', 'true');
+        params.set('_timestamp', String(Date.now()));
+        if (dtData && dtData._timestamp) {
+            params.set('_timestamp', String(dtData._timestamp));
+        }
+
+        if (this.currentListAbort) {
+            try {
+                this.currentListAbort.abort();
+            } catch (e) { /* ignore */ }
+        }
+        this.currentListAbort = new AbortController();
+        const { signal } = this.currentListAbort;
+        const toMs = Number.isFinite(this.requestTimeout) ? this.requestTimeout : 900000;
+        const killTimer = setTimeout(() => {
+            try {
+                this.currentListAbort.abort();
+            } catch (e) { /* ignore */ }
+        }, toMs);
+
+        const url = `/api/outbound-files/list-all?${params.toString()}`;
+        try {
+            const res = await fetch(url, {
+                credentials: 'include',
+                signal,
+                headers: { Accept: 'application/x-ndjson, application/json' }
+            });
+
+            if (!res.ok) {
+                const errText = await res.text().catch(() => '');
+                throw new Error(errText || `HTTP ${res.status}`);
+            }
+
+            const ct = (res.headers.get('Content-Type') || '').toLowerCase();
+            if (!ct.includes('ndjson') && !ct.includes('json') && ct.includes('text')) {
+                const text = await res.text();
+                try {
+                    return JSON.parse(text);
+                } catch (e) {
+                    throw new Error('Unexpected response from list-all');
+                }
+            }
+
+            if (!res.body || !res.body.getReader) {
+                return await res.json();
+            }
+
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let finalPayload = null;
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                    break;
+                }
+                buffer += decoder.decode(value, { stream: true });
+                let nl;
+                while ((nl = buffer.indexOf('\n')) >= 0) {
+                    const line = buffer.slice(0, nl).trim();
+                    buffer = buffer.slice(nl + 1);
+                    if (!line) {
+                        continue;
+                    }
+                    const msg = JSON.parse(line);
+                    if (msg.type === 'progress' && typeof onProgress === 'function') {
+                        onProgress(msg);
+                    } else if (msg.type === 'done') {
+                        finalPayload = msg;
+                    } else if (msg.type === 'error') {
+                        throw new Error(msg.error || msg.message || 'List-all failed');
+                    }
+                }
+            }
+            const tail = buffer.trim();
+            if (!finalPayload && tail) {
+                try {
+                    const msg = JSON.parse(tail);
+                    if (msg.type === 'done') {
+                        finalPayload = msg;
+                    } else if (msg.success !== undefined && msg.files) {
+                        finalPayload = msg;
+                    }
+                } catch (e) {
+                    /* ignore */
+                }
+            }
+            if (!finalPayload) {
+                throw new Error('No result from list-all stream');
+            }
+            const { type: _t, ...rest } = finalPayload;
+            return rest;
+        } finally {
+            clearTimeout(killTimer);
+            this.currentListAbort = null;
+        }
+    }
+
+    /**
+     * Turn list-all JSON into DataTable row objects (same rules as former dataSrc).
+     */
+    transformListAllResponse(json) {
+        const self = this;
+        try {
+            console.log('DataSrc received response:', json);
+
+            if (json.fromCache && json.cachedData) {
+                return json.cachedData;
+            }
+
+            if (!json.success) {
+                console.error('Error:', json.error);
+
+                if (json.needsLogin || json.redirect) {
+                    console.log('Authentication required, redirecting to login');
+                    window.location.href = json.redirect || '/auth/login';
+                    return [];
+                }
+
+                return [];
+            }
+
+            const filesData = json.files || json.data || [];
+
+            if (!filesData || filesData.length === 0) {
+                const isStagingMode = self.currentDataSource === 'staging';
+                const message = isStagingMode ? 'No archive staging data found' : 'No EXCEL files found';
+                $('#invoiceTable tbody').html(`
+                                <tr>
+                                    <td colspan="10" class="text-center p-4">
+                                        <div class="empty-state-container">
+                                            <div class="empty-state-icon mb-3">
+                                                <i class="fas fa-file-excel fa-3x text-muted"></i>
+                                            </div>
+                                            <h5>${message}</h5>
+                                            <p class="text-muted">Try refreshing the page or check your data source settings.</p>
+                                        </div>
+                                    </td>
+                                </tr>
+                            `);
+                return [];
+            }
+
+            const processedData = filesData.map(file => ({
+                ...file,
+                DT_RowId: file.fileName,
+                invoiceNumber: file.invoiceNumber || file.invoice_number || file.fileName.replace(/\.xml$/i, ''),
+                fileName: file.fileName,
+                documentType: file.documentType || file.document_type || 'Invoice',
+                company: file.company,
+                buyerInfo: file.buyerInfo || { registrationName: file.buyerName || file.receiver || 'N/A' },
+                supplierInfo: file.supplierInfo || { registrationName: file.supplierName || file.supplier || 'N/A' },
+                supplierName: file.supplierName || file.supplier,
+                buyerName: file.buyerName || file.receiver,
+                supplier: file.supplier,
+                receiver: file.receiver,
+                uploadedDate: file.uploadedDate ? new Date(file.uploadedDate).toISOString() : new Date().toISOString(),
+                issueDate: file.issueDate,
+                issueTime: file.issueTime,
+                date_submitted: file.submissionDate ? new Date(file.submissionDate).toISOString() : file.date_submitted,
+                date_cancelled: file.date_cancelled ? new Date(file.date_cancelled).toISOString() : null,
+                cancelled_by: file.cancelled_by || null,
+                cancel_reason: file.cancel_reason || file.cancellation_reason || null,
+                status: file.status || 'Pending',
+                source: file.source,
+                uuid: file.uuid || file.UUID || null,
+                totalAmount: file.totalAmount || file.amount || null,
+                fromStaging: file.fromStaging || false,
+                dataSource: file.dataSource || null
+            }));
+
+            console.log('Current Processed Data: ', processedData);
+            dataCache.updateCache(processedData);
+
+            setTimeout(() => {
+                try {
+                    this.updateCardTotals();
+                } catch (e) {
+                    console.error('updateCardTotals failed:', e);
+                }
+            }, 0);
+
+            return processedData;
+        } catch (e) {
+            console.error('transformListAllResponse failed:', e);
+            this.hideLoadingBackdrop(true);
+            try {
+                if ($.fn.DataTable.isDataTable('#invoiceTable')) {
+                    $('#invoiceTable').DataTable().processing(false);
+                }
+            } catch (err) { /* ignore */ }
+            return [];
+        }
     }
 
     startLoadingAnimation() {
@@ -323,10 +654,8 @@ class InvoiceTableManager {
                 $('#excelLoadingProgressBar').attr('aria-valuenow', currentState.progress);
                 $('#excelLoadingProgressPercentage').text(`${currentState.progress}%`);
 
-                // Update document count - simulate progress
-                const total = 10; // Example total
-                const processed = Math.floor(currentState.progress / 100 * total);
-                $('#excelLoadingProcessedCount').text(`${processed}/${total}`);
+                // Timing row: elapsed only (no server %); ETA not shown in this animation mode
+                this.refreshListAllTimingDisplay(null);
 
                 // Update active step
                 $('.excel-step-item').removeClass('excel-active');
@@ -366,6 +695,28 @@ class InvoiceTableManager {
                 updateLoadingState();
                 interval += 200;
                 setTimeout(scheduleNextUpdate, interval);
+            } else if ($('#loadingBackdrop').length && !this._longWaitHintsStarted) {
+                this._longWaitHintsStarted = true;
+                let hi = 0;
+                const hints = [
+                    'Still loading — large folders or slow network paths can take several minutes.',
+                    'Waiting for the server to finish scanning files…',
+                    'If this seems stuck, wait for the request to finish or refresh the page when the browser allows.',
+                ];
+                this.loadingLongWaitInterval = setInterval(() => {
+                    if (!$('#loadingBackdrop').length) {
+                        clearInterval(this.loadingLongWaitInterval);
+                        this.loadingLongWaitInterval = null;
+                        return;
+                    }
+                    const msg = hints[hi % hints.length];
+                    hi++;
+                    $('#excelLoadingStatusMessage').html(`
+                    <div class="excel-status-icon">
+                        <i class="bi bi-arrow-repeat excel-spin"></i>
+                    </div>
+                    <span class="excel-status-text">${msg}</span>`);
+                }, 20000);
             }
         };
 
@@ -375,29 +726,75 @@ class InvoiceTableManager {
         this.factInterval = setInterval(updateFunFact, 5000);
     }
 
-    hideLoadingBackdrop() {
-        // Clear any intervals
+    /**
+     * @param {boolean} [immediate=false] - Skip fade; use after errors/timeouts so the portal never stays blocked
+     */
+    hideLoadingBackdrop(immediate = false) {
         if (this.factInterval) {
             clearInterval(this.factInterval);
+            this.factInterval = null;
         }
+        if (this.loadingLongWaitInterval) {
+            clearInterval(this.loadingLongWaitInterval);
+            this.loadingLongWaitInterval = null;
+        }
+        this._longWaitHintsStarted = false;
+        if (this._listAllTimingInterval) {
+            clearInterval(this._listAllTimingInterval);
+            this._listAllTimingInterval = null;
+        }
+        this._listAllStreamT0 = null;
+        this._listAllStreamMode = false;
 
-        // Ensure DataTables request flags are cleared
         window._dataTablesRequestInProgress = false;
         window._dataTablesRequestStartTime = null;
         this.isRequestInProgress = false;
 
-        $('#loadingBackdrop').fadeOut(300, function() {
-            $(this).remove();
-        });
+        try {
+            if ($.fn.DataTable.isDataTable('#invoiceTable')) {
+                $('#invoiceTable').DataTable().processing(false);
+            }
+        } catch (e) { /* table not ready */ }
+
+        const $b = $('#loadingBackdrop');
+        if (!$b.length) return;
+
+        $b.stop(true, true);
+        if (immediate) {
+            $b.remove();
+        } else {
+            $b.fadeOut(150, function () {
+                $(this).remove();
+            });
+        }
+    }
+
+    /**
+     * Abort the in-flight list request (if any) and tear down loading UI.
+     */
+    dismissStuckLoading() {
+        try {
+            if (this.currentRequest && this.currentRequest.readyState !== 4) {
+                this.currentRequest.abort();
+            }
+        } catch (err) { /* ignore */ }
+        this.currentRequest = null;
+        if (this.currentListAbort) {
+            try {
+                this.currentListAbort.abort();
+            } catch (err) { /* ignore */ }
+            this.currentListAbort = null;
+        }
+        this.hideLoadingBackdrop(true);
     }
 
     // Handle timeout errors with retry logic
     handleTimeoutError() {
-        console.log('Request timed out, implementing retry logic');
+        this.hideLoadingBackdrop(true);
 
         Swal.fire({
             title: 'Request Timeout',
-            text: 'The request is taking longer than expected. Would you like to retry?',
+            text: 'The list request took too long or the connection was reset (common with IIS/proxy limits or slow file shares). Would you like to retry?',
             icon: 'warning',
             showCancelButton: true,
             confirmButtonText: 'Retry',
@@ -433,7 +830,7 @@ class InvoiceTableManager {
             console.log(`Retry attempt ${retryCount + 1}/${this.maxRetries}`);
 
             // Show loading with retry message
-            this.showLoadingBackdrop(`Retrying... (Attempt ${retryCount + 1}/${this.maxRetries})`);
+            this.showLoadingBackdrop(`Retrying... (Attempt ${retryCount + 1}/${this.maxRetries})`, { streamProgress: true });
 
             // Wait before retrying (exponential backoff)
             if (retryCount > 0) {
@@ -446,13 +843,9 @@ class InvoiceTableManager {
             dataCache.invalidateCache();
 
             if (this.table) {
-                this.table.ajax.reload((json) => {
-                    if (json && json.success !== false) {
-                        console.log('Retry successful');
-                        this.hideLoadingBackdrop();
-                    } else {
-                        throw new Error('Invalid response received');
-                    }
+                this.table.ajax.reload(() => {
+                    console.log('Retry successful');
+                    this.hideLoadingBackdrop(false);
                 }, false);
             }
         } catch (error) {
@@ -475,6 +868,11 @@ class InvoiceTableManager {
             // Cancel any ongoing requests
             if (this.currentRequest && this.currentRequest.readyState !== 4) {
                 this.currentRequest.abort();
+            }
+            if (this.currentListAbort) {
+                try {
+                    this.currentListAbort.abort();
+                } catch (e) { /* ignore */ }
             }
 
             // Clear flags
@@ -648,244 +1046,74 @@ class InvoiceTableManager {
                 },
                 processing: true,
                 serverSide: false,
-                ajax: {
-                    url: '/api/outbound-files/list-all', // Default URL
-                    method: 'GET',
-                    timeout: self.requestTimeout, // Use instance timeout
-                    xhrFields: {
-                        withCredentials: true
-                    },
-                    data: function(d) {
-                        // Add cache control parameters
-                        d.forceRefresh = sessionStorage.getItem('forceRefreshOutboundTable') === 'true';
-                        d.manualRefresh = sessionStorage.getItem('manualRefreshOutboundTable') === 'true';
-
-                        // Add timestamp to prevent caching
-                        d._timestamp = new Date().getTime();
-
-                        // Clear the flags after using them
-                        if (d.forceRefresh) {
-                            sessionStorage.removeItem('forceRefreshOutboundTable');
-                            dataCache.invalidateCache();
-                        }
-                        if (d.manualRefresh) {
-                            sessionStorage.removeItem('manualRefreshOutboundTable');
-                            dataCache.invalidateCache();
-                        }
-                        return d;
-                    },
-                    dataSrc: (json) => {
-                        console.log('DataSrc received response:', json);
-
-                        // If we're using the cache, bypass processing
-                        if (json.fromCache && json.cachedData) {
-                            return json.cachedData;
-                        }
-
-                        if (!json.success) {
-                            console.error('Error:', json.error);
-
-                            // Check if it's an authentication error
-                            if (json.needsLogin || json.redirect) {
-                                console.log('Authentication required, redirecting to login');
-                                window.location.href = json.redirect || '/auth/login';
-                                return [];
+                // Live progress: GET /list-all?stream=true returns NDJSON (progress lines + final done payload)
+                ajax: function (dtData, callback) {
+                    const dtPayload = (rows) => ({ data: Array.isArray(rows) ? rows : [] });
+                    (async () => {
+                        let hardFail = false;
+                        try {
+                            const currentTime = Date.now();
+                            if (!self.isDataSourceSwitching && currentTime - self.lastRequestTime < self.requestDebounceDelay) {
+                                if (dataCache.isCacheValid() && Array.isArray(dataCache.tableData)) {
+                                    console.log('Request debounced — serving cached rows');
+                                    callback(dtPayload(dataCache.tableData));
+                                    return;
+                                }
+                                console.log('Request debounced — too soon after last request');
                             }
+                            self.lastRequestTime = currentTime;
 
+                            const forceRefresh = sessionStorage.getItem('forceRefreshOutboundTable') === 'true';
+                            const manualRefresh = sessionStorage.getItem('manualRefreshOutboundTable') === 'true';
 
-                            return [];
-                        }
-
-                        // Handle both response formats: json.files (list-all) and json.data (staging)
-                        const filesData = json.files || json.data || [];
-
-                        if (!filesData || filesData.length === 0) {
-                            // Check if we're in staging mode
-                            const isStagingMode = self.currentDataSource === 'staging';
-
-                            const message = isStagingMode ?
-                                'No archive staging data found' :
-                                'No EXCEL files found';
-
-                            // Show empty state message in table
-                            $('#invoiceTable tbody').html(`
-                                <tr>
-                                    <td colspan="10" class="text-center p-4">
-                                        <div class="empty-state-container">
-                                            <div class="empty-state-icon mb-3">
-                                                <i class="fas fa-file-excel fa-3x text-muted"></i>
-                                            </div>
-                                            <h5>${message}</h5>
-                                            <p class="text-muted">Try refreshing the page or check your data source settings.</p>
-                                        </div>
-                                    </td>
-                                </tr>
-                            `);
-                            return [];
-                        }
-
-                        // Process the files data - handle both live and staging data
-                        const processedData = filesData.map(file => ({
-                            ...file,
-                            DT_RowId: file.fileName,
-                            invoiceNumber: file.invoiceNumber || file.invoice_number || file.fileName.replace(/\.xml$/i, ''),
-                            fileName: file.fileName,
-                            documentType: file.documentType || file.document_type || 'Invoice',
-                            company: file.company,
-                            // Handle staging data supplier/buyer info
-                            buyerInfo: file.buyerInfo || { registrationName: file.buyerName || file.receiver || 'N/A' },
-                            supplierInfo: file.supplierInfo || { registrationName: file.supplierName || file.supplier || 'N/A' },
-                            // Keep original staging field names for the render functions
-                            supplierName: file.supplierName || file.supplier,
-                            buyerName: file.buyerName || file.receiver,
-                            supplier: file.supplier,
-                            receiver: file.receiver,
-                            uploadedDate: file.uploadedDate ? new Date(file.uploadedDate).toISOString() : new Date().toISOString(),
-                            issueDate: file.issueDate,
-                            issueTime: file.issueTime,
-                            date_submitted: file.submissionDate ? new Date(file.submissionDate).toISOString() : file.date_submitted,
-                            date_cancelled: file.date_cancelled ? new Date(file.date_cancelled).toISOString() : null,
-                            cancelled_by: file.cancelled_by || null,
-                            cancel_reason: file.cancel_reason || file.cancellation_reason || null,
-                            status: file.status || 'Pending',
-                            source: file.source,
-                            uuid: file.uuid || file.UUID || null,
-                            totalAmount: file.totalAmount || file.amount || null,
-                            // Staging metadata
-                            fromStaging: file.fromStaging || false,
-                            dataSource: file.dataSource || null
-                        }));
-
-                        console.log('Current Processed Data: ', processedData);
-
-                        // Update the cache with the processed data
-                        dataCache.updateCache(processedData);
-
-                        //console.log("Current Process Data", processedData);
-
-                        // Update card totals after data is loaded
-                        setTimeout(() => this.updateCardTotals(), 0);
-
-                        return processedData;
-                    },
-                    beforeSend: function(jqXHR) {
-                        // Implement request debouncing (but skip during data source switching)
-                        const currentTime = Date.now();
-                        if (!self.isDataSourceSwitching && currentTime - self.lastRequestTime < self.requestDebounceDelay) {
-                            console.log('Request debounced - too soon after last request');
-                            jqXHR.abort();
-                            return false;
-                        }
-                        self.lastRequestTime = currentTime;
-
-                        // Check if another request is already in progress
-                        if (self.isRequestInProgress) {
-                            console.log('Request blocked - another request is already in progress');
-                            jqXHR.abort();
-                            return false;
-                        }
-
-                        // Set flags to indicate request is in progress
-                        self.isRequestInProgress = true;
-                        window._dataTablesRequestInProgress = true;
-                        window._dataTablesRequestStartTime = currentTime;
-
-                        // Show loading for initial load, forced refreshes, or manual refreshes
-                        if (!dataCache.isCacheValid() ||
-                            sessionStorage.getItem('forceRefreshOutboundTable') === 'true' ||
-                            sessionStorage.getItem('manualRefreshOutboundTable') === 'true') {
-                            self.showLoadingBackdrop('Loading and Preparing Your Excel Files');
-                        }
-
-                        return true;
-                    },
-                    complete: function() {
-                        // Clear the DataTables request flag
-                        window._dataTablesRequestInProgress = false;
-                        window._dataTablesRequestStartTime = null;
-
-                        // Reset data source switching flag
-                        self.isDataSourceSwitching = false;
-
-                        // Hide loading backdrop
-                        self.hideLoadingBackdrop();
-                    },
-                    error: function(xhr, error, thrown) {
-                        // Clear the DataTables request flag on error
-                        window._dataTablesRequestInProgress = false;
-                        window._dataTablesRequestStartTime = null;
-                        self.isRequestInProgress = false;
-
-                        console.error('DataTables AJAX error:', {
-                            error: error,
-                            thrown: thrown,
-                            status: xhr.status,
-                            statusText: xhr.statusText,
-                            readyState: xhr.readyState,
-                            responseText: xhr.responseText
-                        });
-
-                        // Hide loading backdrop
-                        self.hideLoadingBackdrop();
-
-                        // Handle specific error types
-                        if (error === 'abort') {
-                            console.log('Request was aborted - this is usually due to a new request being made', {
-                                isDataSourceSwitching: self.isDataSourceSwitching,
-                                currentDataSource: self.currentDataSource,
-                                readyState: xhr.readyState
-                            });
-
-                            // If we're switching data sources, this is expected behavior
-                            if (self.isDataSourceSwitching) {
-                                console.log('✅ Abort during data source switching - this is expected and handled gracefully');
-                                self.isDataSourceSwitching = false; // Reset the flag
+                            // Same-tab warm cache: no network list-all, no full-screen loader (aligns with refresh() when cache valid)
+                            if (dataCache.isCacheValid() && Array.isArray(dataCache.tableData) && !forceRefresh && !manualRefresh) {
+                                console.log('list-all skipped — using in-memory table cache (expires after ' +
+                                    `${Math.round(dataCache.cacheExpiry / 60000)} min; use Refresh for a full rescan)`);
+                                callback(dtPayload(dataCache.tableData));
+                                setTimeout(() => {
+                                    try {
+                                        self.updateCardTotals();
+                                    } catch (e) {
+                                        console.error('updateCardTotals failed:', e);
+                                    }
+                                }, 0);
                                 return;
                             }
 
-                            // Don't show error for other intentional aborts
-                            console.log('✅ Intentional abort - no error display needed');
-                            return;
-                        }
+                            self.isRequestInProgress = true;
+                            window._dataTablesRequestInProgress = true;
+                            window._dataTablesRequestStartTime = currentTime;
 
-                        // Check for authentication errors
-                        if (xhr.status === 401) {
-                            console.log('Authentication error, redirecting to login');
-                            window.location.href = '/auth/login?expired=true';
-                            return;
-                        }
+                            const showOverlay = !dataCache.isCacheValid() || forceRefresh || manualRefresh;
+                            if (showOverlay) {
+                                self.showLoadingBackdrop('Loading and Preparing Your Excel Files', { streamProgress: true });
+                            }
 
-                        // Handle timeout errors
-                        if (error === 'timeout' || xhr.status === 0) {
-                            self.handleTimeoutError();
-                            return;
-                        }
-
-                        // Show appropriate error message
-                        let errorMessage = 'Error loading data. Please try refreshing the page.';
-                        let errorTitle = 'Error Loading Data';
-
-                        if (xhr.status === 403) {
-                            errorMessage = 'Access denied. Please check your permissions.';
-                            errorTitle = 'Access Denied';
-                        } else if (xhr.status === 500) {
-                            errorMessage = 'Server error. Please try again later.';
-                            errorTitle = 'Server Error';
-                        } else if (xhr.status === 0 && error !== 'abort') {
-                            errorMessage = 'Network connection error. Please check your internet connection.';
-                            errorTitle = 'Connection Error';
-                        }
-
-                        // Show error message in table
-                        $('#invoiceTable tbody').html(`
+                            const json = await self.fetchListAllNdjsonStream(dtData, (p) => self.applyListAllStreamProgress(p));
+                            const rows = self.transformListAllResponse(json);
+                            callback(dtPayload(rows));
+                        } catch (e) {
+                            const aborted = e && (e.name === 'AbortError' || /aborted/i.test(String(e.message)));
+                            if (aborted) {
+                                if (dataCache.isCacheValid() && Array.isArray(dataCache.tableData)) {
+                                    callback(dtPayload(dataCache.tableData));
+                                } else {
+                                    callback(dtPayload([]));
+                                }
+                            } else {
+                                hardFail = true;
+                                console.error('list-all stream load failed:', e);
+                                self.hideLoadingBackdrop(true);
+                                $('#invoiceTable tbody').html(`
                             <tr>
                                 <td colspan="12" class="text-center p-4">
                                     <div class="empty-state-container">
                                         <div class="empty-state-icon mb-3">
                                             <i class="fas fa-exclamation-triangle fa-3x text-danger"></i>
                                         </div>
-                                        <h5>${errorTitle}</h5>
-                                        <p class="text-muted">${errorMessage}</p>
+                                        <h5>Error Loading Data</h5>
+                                        <p class="text-muted">${e.message || 'Request failed'}</p>
                                         <div class="mt-3">
                                             <button class="btn btn-primary btn-sm me-2" onclick="window.location.reload()">
                                                 <i class="bi bi-arrow-clockwise"></i> Retry
@@ -898,7 +1126,18 @@ class InvoiceTableManager {
                                 </td>
                             </tr>
                         `);
-                    }
+                                callback(dtPayload([]));
+                            }
+                        } finally {
+                            self.isRequestInProgress = false;
+                            window._dataTablesRequestInProgress = false;
+                            window._dataTablesRequestStartTime = null;
+                            self.isDataSourceSwitching = false;
+                            if (!hardFail) {
+                                self.hideLoadingBackdrop(false);
+                            }
+                        }
+                    })();
                 },
                 order: [
                     [8, 'desc'], // Status first (Pending at top)
@@ -1966,23 +2205,20 @@ class InvoiceTableManager {
 
             this.currentDataSource = 'live';
 
-            // Show loading state
-            this.showLoadingBackdrop('Loading Excel Files from Network');
+            // Force a full list-all fetch with live progress (not a stale cache-only path)
+            dataCache.invalidateCache();
 
             // Clear any existing data first to prevent mixing
             if (this.table) {
                 this.table.clear().draw();
             }
 
-            // Update the table's AJAX URL back to list-all endpoint and reload
-            this.table.ajax.url('/api/outbound-files/list-all').load((json) => {
-                console.log('📊 Live data loaded:', json);
-                console.log('📊 Number of records:', json?.files?.length || 0);
+            this.table.ajax.reload(() => {
+                const n = this.table.rows().count();
+                console.log('📊 Live data loaded, rows:', n);
 
-                // Check if we have data
-                if (!json || !json.files || json.files.length === 0) {
+                if (n === 0) {
                     console.log('No live data available');
-                    // Show empty state for live data - use jQuery to update the table container
                     $('#invoiceTable tbody').html(`
                         <tr>
                             <td colspan="10" class="text-center p-4">
@@ -1998,7 +2234,6 @@ class InvoiceTableManager {
                         </tr>
                     `);
                 } else {
-                    // Apply the appropriate filter
                     if (filter === 'all') {
                         this.table.column(8).search('').draw();
                     } else {
@@ -2006,19 +2241,12 @@ class InvoiceTableManager {
                     }
                 }
 
-
-                // Hide sync status button when switching to live data
                 const syncStatusBtn = document.getElementById('syncStatusBtn');
                 if (syncStatusBtn) {
                     syncStatusBtn.style.display = 'none';
                 }
-                this.hideLoadingBackdrop();
                 this.updateCardTotals();
-            }, (xhr, error, thrown) => {
-                console.error('❌ Error loading live data:', { xhr, error, thrown });
-                this.hideLoadingBackdrop();
-                this.showErrorMessage('Failed to load excel files: ' + error);
-            });
+            }, false);
 
         } catch (error) {
             console.error('Error switching to list-all data:', error);

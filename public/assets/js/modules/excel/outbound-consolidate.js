@@ -91,7 +91,7 @@ class InvoiceTableManager {
             }
             let oldComplete = options.complete;
             options.complete = (jqXHR, textStatus) => {
-                this.hideLoadingBackdrop();
+                this.hideLoadingBackdrop(textStatus !== 'success');
                 if (oldComplete) {
                     oldComplete(jqXHR, textStatus);
                 }
@@ -333,15 +333,32 @@ class InvoiceTableManager {
         this.factInterval = setInterval(updateFunFact, 5000);
     }
 
-    hideLoadingBackdrop() {
-        // Clear any intervals
+    /**
+     * @param {boolean} [immediate=false] - Skip fade after errors/timeouts so the UI is never stuck
+     */
+    hideLoadingBackdrop(immediate = false) {
         if (this.factInterval) {
             clearInterval(this.factInterval);
+            this.factInterval = null;
         }
 
-        $('#loadingBackdrop').fadeOut(300, function() {
-            $(this).remove();
-        });
+        try {
+            if ($.fn.DataTable.isDataTable('#invoiceTable')) {
+                $('#invoiceTable').DataTable().processing(false);
+            }
+        } catch (e) { /* table not ready */ }
+
+        const $b = $('#loadingBackdrop');
+        if (!$b.length) return;
+
+        $b.stop(true, true);
+        if (immediate) {
+            $b.remove();
+        } else {
+            $b.fadeOut(300, function () {
+                $(this).remove();
+            });
+        }
     }
 
     initializeTable() {
@@ -497,56 +514,68 @@ class InvoiceTableManager {
                         return d;
                     },
                     dataSrc: (json) => {
-                        // If we're using the cache, bypass processing
-                        if (json.fromCache && json.cachedData) {
-                            return json.cachedData;
-                        }
+                        try {
+                            // If we're using the cache, bypass processing
+                            if (json.fromCache && json.cachedData) {
+                                return json.cachedData;
+                            }
 
-                        if (!json.success) {
-                            console.error('Error:', json.error);
-                            self.showEmptyState(json.error?.message || 'Failed to load data');
-                            // Don't refresh the page
+                            if (!json.success) {
+                                console.error('Error:', json.error);
+                                self.showEmptyState(json.error?.message || 'Failed to load data');
+                                return [];
+                            }
+
+                            if (!json.files || json.files.length === 0) {
+                                self.showEmptyState('No EXCEL files found');
+                                return [];
+                            }
+
+                            const processedData = json.files.map(file => ({
+                                ...file,
+                                DT_RowId: file.fileName,
+                                invoiceNumber: file.invoiceNumber || file.fileName.replace(/\.xml$/i, ''),
+                                fileName: file.fileName,
+                                documentType: file.documentType || 'Invoice',
+                                company: file.company,
+                                buyerInfo: file.buyerInfo || { registrationName: 'N/A' },
+                                supplierInfo: file.supplierInfo || { registrationName: 'N/A' },
+                                uploadedDate: file.uploadedDate ? new Date(file.uploadedDate).toISOString() : new Date().toISOString(),
+                                issueDate: file.issueDate,
+                                issueTime: file.issueTime,
+                                date_submitted: file.submissionDate ? new Date(file.submissionDate).toISOString() : null,
+                                date_cancelled: file.date_cancelled ? new Date(file.date_cancelled).toISOString() : null,
+                                cancelled_by: file.cancelled_by || null,
+                                cancel_reason: file.cancel_reason || null,
+                                status: file.status || 'Pending',
+                                source: file.source,
+                                uuid: file.uuid || null,
+                                totalAmount: file.totalAmount || null
+                            }));
+
+                            console.log('Current Processed Data: ', processedData);
+
+                            dataCache.updateCache(processedData);
+
+                            setTimeout(() => {
+                                try {
+                                    this.updateCardTotals();
+                                } catch (e) {
+                                    console.error('updateCardTotals failed:', e);
+                                }
+                            }, 0);
+
+                            return processedData;
+                        } catch (e) {
+                            console.error('dataSrc failed:', e);
+                            self.hideLoadingBackdrop(true);
+                            try {
+                                if ($.fn.DataTable.isDataTable('#invoiceTable')) {
+                                    $('#invoiceTable').DataTable().processing(false);
+                                }
+                            } catch (err) { /* ignore */ }
                             return [];
                         }
-
-                        if (!json.files || json.files.length === 0) {
-                            self.showEmptyState('No EXCEL files found');
-                            // Don't refresh the page
-                            return [];
-                        }
-
-                        // Process the files data
-                        const processedData = json.files.map(file => ({
-                            ...file,
-                            DT_RowId: file.fileName,
-                            invoiceNumber: file.invoiceNumber || file.fileName.replace(/\.xml$/i, ''),
-                            fileName: file.fileName,
-                            documentType: file.documentType || 'Invoice',
-                            company: file.company,
-                            buyerInfo: file.buyerInfo || { registrationName: 'N/A' },
-                            supplierInfo: file.supplierInfo || { registrationName: 'N/A' },
-                            uploadedDate: file.uploadedDate ? new Date(file.uploadedDate).toISOString() : new Date().toISOString(),
-                            issueDate: file.issueDate,
-                            issueTime: file.issueTime,
-                            date_submitted: file.submissionDate ? new Date(file.submissionDate).toISOString() : null,
-                            date_cancelled: file.date_cancelled ? new Date(file.date_cancelled).toISOString() : null,
-                            cancelled_by: file.cancelled_by || null,
-                            cancel_reason: file.cancel_reason || null,
-                            status: file.status || 'Pending',
-                            source: file.source,
-                            uuid: file.uuid || null,
-                            totalAmount: file.totalAmount || null
-                        }));
-
-                        console.log('Current Processed Data: ', processedData);
-
-                        // Update the cache with the processed data
-                        dataCache.updateCache(processedData);
-
-                        // Update card totals after data is loaded
-                        setTimeout(() => this.updateCardTotals(), 0);
-
-                        return processedData;
                     },
                     beforeSend: function() {
                         // Only show loading for the initial load or forced refreshes
@@ -554,9 +583,8 @@ class InvoiceTableManager {
                             self.showLoadingBackdrop('Loading and Preparing Your Excel Files');
                         }
                     },
-                    complete: function() {
-                        // Hide loading backdrop
-                        self.hideLoadingBackdrop();
+                    complete: function(jqXHR, textStatus) {
+                        self.hideLoadingBackdrop(textStatus !== 'success');
                     }
                 },
                 order: [

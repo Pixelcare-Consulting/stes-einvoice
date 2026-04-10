@@ -63,9 +63,10 @@ router.get('/stats', async (req, res) => {
                     },
                     where: {
                         created_at: {
-                            gte: startOfWeek.toISOString() // Convert to string for Prisma
-                        }
-                    }
+                            // Pass Date so Prisma/SQL Server bind a datetime parameter (ISO strings can trigger error 241)
+                            gte: startOfWeek,
+                        },
+                    },
                 });
 
                 // Get inbound data for the week
@@ -76,9 +77,9 @@ router.get('/stats', async (req, res) => {
                     },
                     where: {
                         created_at: {
-                            gte: startOfWeek.toISOString() // Convert to string for Prisma
-                        }
-                    }
+                            gte: startOfWeek,
+                        },
+                    },
                 });
 
                 // Get daily data for the week

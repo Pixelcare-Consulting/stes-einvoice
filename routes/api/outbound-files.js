@@ -5,6 +5,7 @@ const fs = require('fs');
 const fsPromises = fs.promises;
 const XLSX = require('xlsx');
 const { processExcelData } = require('../../services/lhdn/processExcelData');
+const { extractSupplierInfo, extractBuyerInfo } = require('../../services/lhdn/outboundPartyNames');
 const { mapToLHDNFormat } = require('../../services/lhdn/lhdnMapper');
 const prisma = require('../../src/lib/prisma');
 const moment = require('moment');
@@ -35,7 +36,6 @@ const CACHE_KEY_PREFIX = 'outbound_files';
  */
 async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req, type = null, company = null, date = null) {
     try {
-        console.log(`Starting polling for submission ${submissionUid}`);
 
         // Create a new LHDNSubmitter instance
         const submitter = new LHDNSubmitter(req);
@@ -46,7 +46,6 @@ async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req
 
         try {
             token = await getTokenSession();
-            console.log('Using token from AuthorizeToken.ini for polling');
         } catch (tokenError) {
             console.error('Error getting token from AuthorizeToken.ini for polling:', tokenError);
             throw new Error('Failed to retrieve authentication token from AuthorizeToken.ini');
@@ -68,7 +67,6 @@ async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req
 
         // If the document already has a completed status, don't poll again
         if (existingStatus) {
-            console.log(`Document ${submissionUid} already has status ${existingStatus.status}, skipping polling`);
             return {
                 success: true,
                 status: existingStatus.status.toLowerCase(),
@@ -82,7 +80,6 @@ async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req
         const result = await submitter.getSubmissionDetails(submissionUid, token);
 
         if (result.success) {
-            console.log(`Polling successful for ${submissionUid}, status: ${result.status}`);
 
             // Normalize status to lowercase for consistency
             const normalizedStatus = result.status.toLowerCase();
@@ -104,7 +101,6 @@ async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req
 
             // If the status is valid/invalid/partially valid, we're done polling
             if (normalizedStatus === 'valid' || normalizedStatus === 'invalid' || normalizedStatus === 'partially valid') {
-                console.log(`Document ${submissionUid} has final status ${normalizedStatus}, polling complete`);
             }
 
             return result;
@@ -112,7 +108,6 @@ async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req
             // Special case: If we get an error with "Invalid response format for status: 200",
             // it might be because the document is already valid but the response format is unexpected
             if (result.error && result.error.includes('Invalid response format for status: 200')) {
-                console.log(`Received 200 status for ${submissionUid} but with unexpected format, assuming valid`);
 
                 // Update the status to Valid
                 await submitter.updateSubmissionStatus({
@@ -144,7 +139,6 @@ async function pollSubmissionStatus(submissionUid, fileName, invoice_number, req
 
         // If the error is about "Invalid response format for status: 200", handle it specially
         if (error.message && error.message.includes('Invalid response format for status: 200')) {
-            console.log(`Received 200 status for ${submissionUid} but with error, assuming valid`);
 
             // Update the status to Valid (not Completed)
             await submitter.updateSubmissionStatus({
@@ -269,9 +263,40 @@ async function getUpdatedStatuses(since) {
 
         return updatedStatuses;
     } catch (error) {
-        console.error('Error getting updated statuses:', error);
         return [];
     }
+}
+
+/** Coerce DB / raw-query values to Date; invalid strings (e.g. "getdate()") become null. */
+function coerceSqlServerDate(value) {
+    if (value == null) return null;
+    if (value instanceof Date && !Number.isNaN(value.getTime())) return value;
+    if (typeof value === 'string' && value.trim().toLowerCase() === 'getdate()') return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** Normalize a WP_OUTBOUND_STATUS row from $queryRaw (SQL Server key casing varies). */
+function mapOutboundStatusRow(row) {
+    if (!row || typeof row !== 'object') return null;
+    const g = (key) =>
+        row[key] ??
+        row[key?.toLowerCase?.()] ??
+        row[key?.toUpperCase?.()];
+    return {
+        id: g('id'),
+        UUID: g('UUID') ?? g('uuid'),
+        submissionUid: g('submissionUid') ?? g('submissionuid'),
+        fileName: g('fileName') ?? g('filename'),
+        filePath: g('filePath') ?? g('filepath'),
+        invoice_number: g('invoice_number') ?? g('Invoice_Number'),
+        status: g('status'),
+        date_submitted: coerceSqlServerDate(g('date_submitted')),
+        date_cancelled: coerceSqlServerDate(g('date_cancelled')),
+        cancellation_reason: g('cancellation_reason'),
+        cancelled_by: g('cancelled_by'),
+        updated_at: coerceSqlServerDate(g('updated_at'))
+    };
 }
 
 /**
@@ -425,7 +450,8 @@ async function getOutgoingConfig() {
 /**
  * Read Excel file with optimized performance
  */
-async function readExcelWithLogging(filePath) {
+async function readExcelWithLogging(filePath, opts = {}) {
+    const maxSheetRows = opts.maxSheetRows ?? 1000;
     try {
         // Use a more efficient approach to read Excel files
         // Only read the first sheet and the necessary data
@@ -436,7 +462,7 @@ async function readExcelWithLogging(filePath) {
             cellStyles: false,       // Don't parse styles
             cellDates: false,        // Don't convert dates
             sheetStubs: false,       // Don't generate stubs for empty cells
-            sheetRows: 1000,         // Limit to first 1000 rows for performance
+            sheetRows: maxSheetRows,
             bookImages: false,       // Don't parse images
             bookVBA: false           // Don't parse VBA
         });
@@ -510,11 +536,78 @@ async function logError(description, error, options = {}) {
 }
 
 /**
+ * NDJSON streaming for GET /list-all?stream=true — one progress object per line, final line type "done".
+ */
+function createListAllStreamHelpers(res, useNdjsonStream) {
+    let headersSent = false;
+    const ensureHeaders = () => {
+        if (!useNdjsonStream || headersSent) {
+            return;
+        }
+        headersSent = true;
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('X-Accel-Buffering', 'no');
+    };
+    return {
+        emitProgress(payload) {
+            if (!useNdjsonStream) {
+                return;
+            }
+            ensureHeaders();
+            try {
+                if (!res.writableEnded) {
+                    res.write(`${JSON.stringify({ type: 'progress', ...payload })}\n`);
+                }
+            } catch (e) {
+                /* client disconnected */
+            }
+        },
+        sendDone(body) {
+            if (useNdjsonStream) {
+                ensureHeaders();
+                try {
+                    if (!res.writableEnded) {
+                        res.write(`${JSON.stringify({ type: 'done', ...body })}\n`);
+                        res.end();
+                    }
+                } catch (e) {
+                    /* ignore */
+                }
+            } else {
+                res.json(body);
+            }
+        },
+        sendError(httpStatus, body) {
+            if (useNdjsonStream) {
+                if (!headersSent) {
+                    res.status(httpStatus);
+                }
+                ensureHeaders();
+                try {
+                    if (!res.writableEnded) {
+                        res.write(`${JSON.stringify({ type: 'error', ...body })}\n`);
+                        res.end();
+                    }
+                } catch (e) {
+                    /* ignore */
+                }
+            } else {
+                res.status(httpStatus).json(body);
+            }
+        }
+    };
+}
+
+/**
  * List all files from network directories with caching and duplicate filtering
  * Optimized to fetch only the latest timestamp files and handle duplicates
  */
 router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
     ////console.log('Starting list-all endpoint');
+
+    const useNdjsonStream = req.query.stream === 'true';
+    const stream = createListAllStreamHelpers(res, useNdjsonStream);
 
     const processLog = {
         details: [],
@@ -529,17 +622,24 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
         const manualRefresh = req.query.manualRefresh === 'true'; // New parameter for manual refresh button
         const realTime = req.query.realTime === 'true';
 
-        // Get the latest status update timestamp
-        ////console.log('Fetching latest status update');
-        const latestStatusUpdate = await prisma.wP_OUTBOUND_STATUS.findFirst({
-            select: {
-                updated_at: true
-            },
-            orderBy: {
-                updated_at: 'desc'
+        // Latest activity probe — raw SQL + order by id avoids Prisma DateTime errors on bad updated_at.
+        let latestStatusUpdate = null;
+        try {
+            const latestRows = await prisma.$queryRaw`
+                SELECT TOP 1 [updated_at], [created_at]
+                FROM [WP_OUTBOUND_STATUS]
+                ORDER BY [id] DESC
+            `;
+            const lr = Array.isArray(latestRows) ? latestRows[0] : null;
+            if (lr) {
+                const u = coerceSqlServerDate(lr.updated_at ?? lr.UPDATED_AT);
+                const c = coerceSqlServerDate(lr.created_at ?? lr.CREATED_AT);
+                const ts = u || c;
+                if (ts) latestStatusUpdate = { updated_at: ts };
             }
-        });
-        ////console.log('Latest status update:', latestStatusUpdate);
+        } catch {
+            /* ignore */
+        }
 
         // If initialLoad=true is provided, force cache refresh
         // If forceRefresh=true is provided, force cache refresh
@@ -611,7 +711,12 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
                         fileCache.set(cacheKey, updatedCache);
 
                         // Return the incrementally updated data
-                        return res.json({
+                        stream.emitProgress({
+                            phase: 'cache',
+                            percent: 100,
+                            message: `Applied ${updatedStatuses.length} status update(s) from database`
+                        });
+                        stream.sendDone({
                             success: true,
                             files: updatedFiles,
                             processLog: cachedData.processLog,
@@ -621,6 +726,7 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
                             timestamp: new Date().toISOString(),
                             cachedAt: cachedData.timestamp
                         });
+                        return;
                     }
                 }
 
@@ -637,7 +743,12 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
                 // If no changes needed, return cached data
                 if (!hasNewFiles && !hasStatusUpdates) {
                     ////console.log('Returning cached data - no changes detected');
-                    return res.json({
+                    stream.emitProgress({
+                        phase: 'cache',
+                        percent: 100,
+                        message: 'Loaded from server cache (no folder rescan)'
+                    });
+                    stream.sendDone({
                         success: true,
                         files: cachedData.files,
                         processLog: cachedData.processLog,
@@ -646,6 +757,7 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
                         lastStatusUpdate: cachedData.lastStatusUpdate,
                         realTime: realTime
                     });
+                    return;
                 }
 
                 // If only new files and no status changes
@@ -682,20 +794,18 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
                 throw new Error('Invalid SAP configuration format');
             }
         }
-        // Get inbound statuses for comparison
-        ////console.log('Fetching inbound statuses');
-        const inboundStatuses = await prisma.wP_INBOUND_STATUS.findMany({
-            select: {
-                internalId: true,
-                status: true,
-                updated_at: true
-            },
-            where: {
-                status: {
-                    startsWith: 'Invalid'
-                }
-            }
-        });
+        // Invalid inbound rows only — raw SQL never reads updated_at (may be literal "getdate()" string).
+        const inboundRows = await prisma.$queryRaw`
+            SELECT [internalId] AS [internalId], [status] AS [status]
+            FROM [WP_INBOUND_STATUS]
+            WHERE [status] LIKE 'Invalid%'
+        `;
+        const inboundStatuses = Array.isArray(inboundRows)
+            ? inboundRows.map((r) => ({
+                internalId: r.internalId ?? r.internal_id ?? null,
+                status: r.status ?? r.Status ?? null
+            }))
+            : [];
 
         // Create a map of inbound statuses for quick lookup
         const inboundStatusMap = new Map();
@@ -705,17 +815,22 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
             }
         });
 
-        // Fetch outbound statuses that might need updates
-        ////console.log('Fetching outbound statuses');
+        // Fetch outbound id + invoice_number only (avoids deserializing bad DateTime on full rows).
         let outboundStatusesToUpdate = [];
         if (inboundStatusMap.size > 0) {
-            outboundStatusesToUpdate = await prisma.wP_OUTBOUND_STATUS.findMany({
-                where: {
-                    status: {
-                        notIn: ['Cancelled', 'Failed', 'Invalid', 'Rejected']
-                    }
-                }
-            });
+            const obRows = await prisma.$queryRaw`
+                SELECT [id], [invoice_number]
+                FROM [WP_OUTBOUND_STATUS]
+                WHERE [status] NOT IN ('Cancelled', 'Failed', 'Invalid', 'Rejected')
+            `;
+            outboundStatusesToUpdate = Array.isArray(obRows)
+                ? obRows
+                    .map((r) => ({
+                        id: r.id ?? r.ID,
+                        invoice_number: r.invoice_number ?? r.INVOICE_NUMBER ?? r.Invoice_Number
+                    }))
+                    .filter((r) => r.id != null && r.invoice_number != null)
+                : [];
         }
 
         // Process status updates in batches
@@ -731,7 +846,7 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
                 for (const outbound of batch) {
                     if (outbound.invoice_number && inboundStatusMap.has(outbound.invoice_number)) {
                         const inbound = inboundStatusMap.get(outbound.invoice_number);
-                        if (inbound.status.startsWith('Invalid')) {
+                        if (inbound.status && inbound.status.startsWith('Invalid')) {
                             batchPromises.push(
                                 prisma.wP_OUTBOUND_STATUS.update({
                                     where: {
@@ -758,26 +873,20 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
             }
         }
 
-        // Get existing submission statuses
-        ////console.log('Fetching submission statuses');
-        const submissionStatuses = await prisma.wP_OUTBOUND_STATUS.findMany({
-            select: {
-                id: true,
-                UUID: true,
-                submissionUid: true,
-                fileName: true,
-                filePath: true,
-                invoice_number: true,
-                status: true,
-                date_submitted: true,
-                date_cancelled: true,
-                cancellation_reason: true,
-                cancelled_by: true,
-                updated_at: true
-            },
-            orderBy: {
-                updated_at: 'desc'
-            }
+        const submissionRaw = await prisma.$queryRaw`
+            SELECT [id], [UUID], [submissionUid], [fileName], [filePath], [invoice_number],
+                   [status], [date_submitted], [date_cancelled], [cancellation_reason], [cancelled_by], [updated_at]
+            FROM [WP_OUTBOUND_STATUS]
+            ORDER BY [id] DESC
+        `;
+        const submissionStatuses = Array.isArray(submissionRaw)
+            ? submissionRaw.map(mapOutboundStatusRow).filter(Boolean)
+            : [];
+
+        stream.emitProgress({
+            phase: 'prepare',
+            percent: 10,
+            message: 'Submission status loaded; scanning network folders…'
         });
 
         // Create status lookup map
@@ -803,17 +912,52 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
         const files = [];
         const types = ['Manual', 'Schedule'];
 
+        const scanCount = { Manual: 0, Schedule: 0 };
+        let scanThrottleAt = 0;
+        const onScannedFile = (folderType) => {
+            if (folderType !== 'Manual' && folderType !== 'Schedule') {
+                return;
+            }
+            scanCount[folderType]++;
+            const combined = scanCount.Manual + scanCount.Schedule;
+            const now = Date.now();
+            if (now - scanThrottleAt < 120 && combined % 4 !== 0) {
+                return;
+            }
+            scanThrottleAt = now;
+            let percent;
+            if (folderType === 'Manual') {
+                percent = Math.min(52, 12 + scanCount.Manual * 0.32);
+            } else {
+                percent = Math.min(90, 52 + scanCount.Schedule * 0.32);
+            }
+            stream.emitProgress({
+                phase: 'scan',
+                source: folderType,
+                filesProcessed: scanCount[folderType],
+                totalFilesSeen: combined,
+                percent,
+                message: `${folderType}: read ${scanCount[folderType]} file(s) (${combined} total)`
+            });
+        };
+
         // Process directories
         ////console.log('Processing directories');
         for (const type of types) {
             const typeDir = path.join(settings.networkPath, type);
             try {
-                await processTypeDirectory(typeDir, type, files, processLog, statusMap);
+                await processTypeDirectory(typeDir, type, files, processLog, statusMap, onScannedFile);
             } catch (dirError) {
                 console.error(`Error processing ${type} directory:`, dirError);
                 // Continue with other directories even if one fails
             }
         }
+
+        stream.emitProgress({
+            phase: 'merge',
+            percent: 93,
+            message: 'Merging duplicate invoices and sorting…'
+        });
 
         // Create a map for latest documents
         ////console.log('Processing latest documents');
@@ -867,7 +1011,12 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
         }
 
         ////console.log('Sending response');
-        res.json({
+        stream.emitProgress({
+            phase: 'final',
+            percent: 99,
+            message: 'Finishing…'
+        });
+        stream.sendDone({
             success: true,
             files: mergedFiles,
             processLog,
@@ -886,7 +1035,7 @@ router.get('/list-all', auth.isApiAuthenticated, async (req, res) => {
             console.error('Failed to log error:', logError);
         }
 
-        res.status(500).json({
+        stream.sendError(500, {
             success: false,
             error: error.message,
             processLog,
@@ -940,7 +1089,6 @@ router.get('/check-submission/:docNum', async (req, res) => {
  */
 router.post('/sync-amounts', async (req, res) => {
     try {
-        console.log('Starting amount sync from WP_INBOUND_STATUS to WP_OUTBOUND_STATUS');
 
         // Get all records from WP_INBOUND_STATUS that have amount data
         const inboundRecords = await prisma.wP_INBOUND_STATUS.findMany({
@@ -971,7 +1119,6 @@ router.post('/sync-amounts', async (req, res) => {
             }
         });
 
-        console.log(`Found ${inboundRecords.length} inbound records with amount data`);
 
         let updatedCount = 0;
         let matchedCount = 0;
@@ -1024,7 +1171,6 @@ router.post('/sync-amounts', async (req, res) => {
                         });
 
                         updatedCount++;
-                        console.log(`Updated outbound record ${outboundRecord.id} with amount: ${amount}`);
                     }
                 }
             } catch (error) {
@@ -1032,7 +1178,6 @@ router.post('/sync-amounts', async (req, res) => {
             }
         }
 
-        console.log(`Sync completed: ${matchedCount} matches found, ${updatedCount} records updated`);
 
         res.json({
             success: true,
@@ -1060,7 +1205,6 @@ router.post('/sync-amounts', async (req, res) => {
  */
 async function autoSyncWithInbound() {
     try {
-        console.log('Starting auto-sync with WP_INBOUND_STATUS...');
 
         // Get all records from WP_OUTBOUND_STATUS that need syncing
         const outboundRecords = await prisma.wP_OUTBOUND_STATUS.findMany({
@@ -1071,7 +1215,6 @@ async function autoSyncWithInbound() {
             }
         });
 
-        console.log(`Found ${outboundRecords.length} outbound records to sync`);
 
         for (const outboundRecord of outboundRecords) {
             try {
@@ -1097,14 +1240,12 @@ async function autoSyncWithInbound() {
                             updated_at: new Date()
                         }
                     });
-                    console.log(`Synced record ${outboundRecord.invoice_number}: ${outboundRecord.status} -> ${inboundRecord.status}`);
                 }
             } catch (syncError) {
                 console.error(`Error syncing record ${outboundRecord.id}:`, syncError);
             }
         }
 
-        console.log('Auto-sync completed');
     } catch (error) {
         console.error('Error during auto-sync:', error);
     }
@@ -1115,14 +1256,12 @@ async function autoSyncWithInbound() {
  */
 router.get('/staging-data', auth.isApiAuthenticated, async (req, res) => {
     try {
-        console.log('Fetching staging data from WP_OUTBOUND_STATUS with auto-sync');
 
         // Auto-sync with inbound status before fetching data
         await autoSyncWithInbound();
 
         // First, let's try to get a count to see if there are any records
         const recordCount = await prisma.wP_OUTBOUND_STATUS.count();
-        console.log(`Total records in WP_OUTBOUND_STATUS: ${recordCount}`);
 
         // Get all records from WP_OUTBOUND_STATUS with all available fields
         const stagingRecords = await prisma.wP_OUTBOUND_STATUS.findMany({
@@ -1174,7 +1313,6 @@ router.get('/staging-data', auth.isApiAuthenticated, async (req, res) => {
                         });
                         record.status = 'Completed';
                         record.updated_at = now;
-                        console.log(`Updated status to Completed for record ${record.id} (${record.invoice_number}) - 72 hours passed`);
                     } catch (updateError) {
                         console.error(`Error updating status for record ${record.id}:`, updateError);
                     }
@@ -1240,11 +1378,9 @@ router.get('/staging-data', auth.isApiAuthenticated, async (req, res) => {
             dataSource: 'WP_OUTBOUND_STATUS'
         }));
 
-        console.log(`Found ${transformedFiles.length} staging records`);
 
         // Log first record for debugging
         if (transformedFiles.length > 0) {
-            console.log('Sample transformed record:', JSON.stringify(transformedFiles[0], null, 2));
         }
 
         res.json({
@@ -1307,7 +1443,6 @@ function extractInvoiceFromFileName(fileName) {
  */
 router.post('/cleanup-old', async (req, res) => {
     try {
-        console.log('Starting cleanup of old files...');
 
         const threeMonthsAgo = new Date();
         threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
@@ -1326,7 +1461,6 @@ router.post('/cleanup-old', async (req, res) => {
                 }
             });
             recordsDeleted = deleteResult.count;
-            console.log(`Deleted ${recordsDeleted} old database records`);
         } catch (dbError) {
             console.error('Error deleting database records:', dbError);
             errors.push(`Database cleanup failed: ${dbError.message}`);
@@ -1363,7 +1497,6 @@ router.post('/cleanup-old', async (req, res) => {
 
                                     // Delete the entire folder
                                     fs.rmSync(folderPath, { recursive: true, force: true });
-                                    console.log(`Deleted folder: ${folderPath} (${files.length} files)`);
                                 }
                             } catch (folderError) {
                                 console.error(`Error processing folder ${dateFolder}:`, folderError);
@@ -1380,7 +1513,6 @@ router.post('/cleanup-old', async (req, res) => {
             errors.push(`File cleanup failed: ${fileError.message}`);
         }
 
-        console.log(`Cleanup completed. Files deleted: ${filesDeleted}, Records deleted: ${recordsDeleted}`);
 
         res.json({
             success: true,
@@ -1476,7 +1608,7 @@ router.post('/:filename/open', async (req, res) => {
 /**
  * Process type directory
  */
-async function processTypeDirectory(typeDir, type, files, processLog, statusMap) {
+async function processTypeDirectory(typeDir, type, files, processLog, statusMap, onFileProcessed) {
     try {
         // Check if directory exists
         try {
@@ -1508,7 +1640,7 @@ async function processTypeDirectory(typeDir, type, files, processLog, statusMap)
                 if (!stats.isDirectory()) {
                     return; // Skip if not a directory
                 }
-                await processCompanyDirectory(companyDir, company, type, files, processLog, statusMap);
+                await processCompanyDirectory(companyDir, company, type, files, processLog, statusMap, onFileProcessed);
             } catch (companyError) {
                 console.error(`Error processing company ${company}:`, companyError);
                 processLog.details.push({
@@ -1534,7 +1666,7 @@ async function processTypeDirectory(typeDir, type, files, processLog, statusMap)
 /**
  * Process company directory
  */
-async function processCompanyDirectory(companyDir, company, type, files, processLog, statusMap) {
+async function processCompanyDirectory(companyDir, company, type, files, processLog, statusMap, onFileProcessed) {
     try {
         // Check if directory exists
         try {
@@ -1566,7 +1698,7 @@ async function processCompanyDirectory(companyDir, company, type, files, process
                 if (!stats.isDirectory()) {
                     return; // Skip if not a directory
                 }
-                await processDateDirectory(dateDir, date, company, type, files, processLog, statusMap);
+                await processDateDirectory(dateDir, date, company, type, files, processLog, statusMap, onFileProcessed);
             } catch (dateError) {
                 console.error(`Error processing date directory ${date}:`, dateError);
                 processLog.details.push({
@@ -1593,7 +1725,7 @@ async function processCompanyDirectory(companyDir, company, type, files, process
 /**
  * Process date directory
  */
-async function processDateDirectory(dateDir, date, company, type, files, processLog, statusMap) {
+async function processDateDirectory(dateDir, date, company, type, files, processLog, statusMap, onFileProcessed) {
     try {
         // Validate and normalize date format
         const normalizedDate = moment(date, ['YYYY-MM-DD', 'YYYY-DD-MM']).format('YYYY-MM-DD');
@@ -1616,7 +1748,7 @@ async function processDateDirectory(dateDir, date, company, type, files, process
             const batch = dirFiles.slice(i, i + batchSize);
             // Process batch of files in parallel
             await Promise.all(batch.map(file =>
-                processFile(file, dateDir, normalizedDate, company, type, files, processLog, statusMap)
+                processFile(file, dateDir, normalizedDate, company, type, files, processLog, statusMap, onFileProcessed)
             ));
         }
     } catch (error) {
@@ -1769,7 +1901,12 @@ function isValidFileFormat(fileName) {
 // }
 
 
-function extractTotalAmount(data) {
+/**
+ * @param {object} [options]
+ * @param {boolean} [options.skipFullGridScan] - If true, skip O(rows*cols) Method 3 (outbound list-all speed).
+ */
+function extractTotalAmount(data, options = {}) {
+    const { skipFullGridScan = false } = options;
     try {
         // console.log('🔍 [DEBUG] extractTotalAmount - Starting extraction with data length:', data?.length);
 
@@ -1975,51 +2112,43 @@ function extractTotalAmount(data) {
             }
         }
 
-        // Method 3: Alternative search patterns for different Excel formats
-        // console.log('🔍 [DEBUG] extractTotalAmount - Trying alternative search patterns');
+        // Method 3: full grid scan (very slow on large sheets × many files — skip for outbound listing)
+        if (!skipFullGridScan) {
+            for (let i = 0; i < data.length; i++) {
+                const row = data[i];
+                if (!Array.isArray(row)) continue;
 
-        // Look for rows containing total amounts with different patterns
-        for (let i = 0; i < data.length; i++) {
-            const row = data[i];
-            if (!Array.isArray(row)) continue;
+                for (let j = 0; j < row.length; j++) {
+                    const cell = row[j];
+                    if (cell !== null && cell !== undefined) {
+                        const numericValue = Number(cell);
+                        if (
+                            !isNaN(numericValue) &&
+                            numericValue >= 0.01 &&
+                            numericValue <= 999999999
+                        ) {
+                            currency = "MYR";
 
-            // Check if this row contains amount-like data
-            for (let j = 0; j < row.length; j++) {
-                const cell = row[j];
-                if (cell !== null && cell !== undefined) {
-                    const numericValue = Number(cell);
-                    // Look for reasonable invoice amounts (between 0.01 and 999999999)
-                    if (
-                        !isNaN(numericValue) &&
-                        numericValue >= 0.01 &&
-                        numericValue <= 999999999
-                    ) {
-                        // console.log('🔍 [DEBUG] extractTotalAmount - Found potential amount:', numericValue, 'at row', i, 'col', j);
-
-                        // Try to find currency in the same row or nearby rows
-                        currency = "MYR"; // Reset to default
-
-                        // Check same row for currency
-                        for (let k = 0; k < row.length; k++) {
-                            const currencyCell = row[k];
-                            if (
-                                typeof currencyCell === "string" &&
-                                /^[A-Z]{3}$/.test(currencyCell.trim())
-                            ) {
-                                currency = currencyCell.trim();
-                                break;
+                            for (let k = 0; k < row.length; k++) {
+                                const currencyCell = row[k];
+                                if (
+                                    typeof currencyCell === "string" &&
+                                    /^[A-Z]{3}$/.test(currencyCell.trim())
+                                ) {
+                                    currency = currencyCell.trim();
+                                    break;
+                                }
                             }
+
+                            const formattedAmount = `${currency} ${numericValue.toLocaleString(
+                                "en-US",
+                                {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                }
+                            )}`;
+                            return formattedAmount;
                         }
-
-                        const formattedAmount = `${currency} ${numericValue.toLocaleString(
-                            "en-US",
-                            {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                            }
-                        )}`;
-                        // console.log('✅ [DEBUG] extractTotalAmount - Alternative method result:', formattedAmount);
-                        return formattedAmount;
                     }
                 }
             }
@@ -2036,8 +2165,11 @@ function extractTotalAmount(data) {
 
 /**
  * Helper function to extract currency information from Excel data
+ * @param {object} [options]
+ * @param {boolean} [options.skipFullGridScan] - Skip slow all-cells currency search (list-all).
  */
-function extractCurrencyInfo(data) {
+function extractCurrencyInfo(data, options = {}) {
+    const { skipFullGridScan = false } = options;
     try {
         //console.log('🔍 [DEBUG] extractCurrencyInfo - Starting currency extraction');
 
@@ -2093,23 +2225,22 @@ function extractCurrencyInfo(data) {
             }
         }
 
-        // Method 3: Search all rows for currency patterns
-        for (let i = 0; i < data.length; i++) {
-            const row = data[i];
-            if (!Array.isArray(row)) continue;
+        if (!skipFullGridScan) {
+            for (let i = 0; i < data.length; i++) {
+                const row = data[i];
+                if (!Array.isArray(row)) continue;
 
-            for (let j = 0; j < row.length; j++) {
-                const cell = row[j];
-                if (typeof cell === "string") {
-                    const trimmed = cell.trim();
-                    // Check for common currency codes
-                    if (
-                        /^(USD|EUR|GBP|SGD|MYR|JPY|CNY|AUD|CAD|CHF|HKD|THB|INR|KRW)$/.test(
-                            trimmed
-                        )
-                    ) {
-                        // console.log('✅ [DEBUG] extractCurrencyInfo - Found currency pattern:', trimmed);
-                        return trimmed;
+                for (let j = 0; j < row.length; j++) {
+                    const cell = row[j];
+                    if (typeof cell === "string") {
+                        const trimmed = cell.trim();
+                        if (
+                            /^(USD|EUR|GBP|SGD|MYR|JPY|CNY|AUD|CAD|CHF|HKD|THB|INR|KRW)$/.test(
+                                trimmed
+                            )
+                        ) {
+                            return trimmed;
+                        }
                     }
                 }
             }
@@ -2120,66 +2251,6 @@ function extractCurrencyInfo(data) {
     } catch (error) {
         console.error("❌ [ERROR] extractCurrencyInfo - Error:", error);
         return "MYR";
-    }
-}
-/**
- * Find the Excel "H" (header) row in sheet_to_json(..., { header: 1 }) output.
- * Aligns with LHDN templates processed by services/lhdn/processExcelData.js.
- */
-function findOutboundHeaderRowArray(data) {
-    if (!data || !Array.isArray(data)) return null;
-    for (let i = 0; i < data.length; i++) {
-        const row = data[i];
-        if (!Array.isArray(row) || row.length === 0) continue;
-        const first = row[0];
-        if (first === 'H' || first === 'h') return row;
-    }
-    // Legacy: some exports assumed the header was always the 4th row
-    if (data[3] && Array.isArray(data[3])) return data[3];
-    return null;
-}
-
-function normalizeOutboundPartyName(value) {
-    if (value == null) return null;
-    if (typeof value === 'number' && !Number.isNaN(value)) return String(value);
-    if (typeof value === 'string') {
-        const t = value.trim();
-        return t.length ? t : null;
-    }
-    return null;
-}
-
-/**
- * Supplier party name for outbound list — field index 25 matches processExcelData (RegistrationName).
- */
-function extractSupplierInfo(data) {
-    try {
-        const headerRow = findOutboundHeaderRowArray(data);
-        if (!headerRow) return {};
-        const name =
-            normalizeOutboundPartyName(headerRow[25]) ||
-            normalizeOutboundPartyName(headerRow[29]);
-        return { registrationName: name };
-    } catch (error) {
-        console.error('Error extracting supplier info:', error);
-        return {};
-    }
-}
-
-/**
- * Buyer / receiver party name — field index 36 matches processExcelData (RegistrationName).
- */
-function extractBuyerInfo(data) {
-    try {
-        const headerRow = findOutboundHeaderRowArray(data);
-        if (!headerRow) return {};
-        const name =
-            normalizeOutboundPartyName(headerRow[36]) ||
-            normalizeOutboundPartyName(headerRow[41]);
-        return { registrationName: name };
-    } catch (error) {
-        console.error('Error extracting buyer info:', error);
-        return {};
     }
 }
 
@@ -2323,7 +2394,16 @@ function extractDates(data) {
  *
  * Process individual file
  */
-async function processFile(file, dateDir, date, company, type, files, processLog, statusMap) {
+async function processFile(file, dateDir, date, company, type, files, processLog, statusMap, onFileProcessed) {
+    const notifyFile = () => {
+        if (typeof onFileProcessed === 'function') {
+            try {
+                onFileProcessed(type);
+            } catch (e) {
+                /* ignore progress errors */
+            }
+        }
+    };
     processLog.summary.total++;
     const logEntry = { file, valid: false, error: null };
 
@@ -2337,6 +2417,7 @@ async function processFile(file, dateDir, date, company, type, files, processLog
             };
             processLog.summary.invalid++;
             processLog.details.push(logEntry);
+            notifyFile();
             return;
         }
 
@@ -2349,6 +2430,7 @@ async function processFile(file, dateDir, date, company, type, files, processLog
                 details: 'File name must follow the format: XX_InvoiceNumber_eInvoice_YYYYMMDDHHMMSS'
             };
             processLog.details.push(logEntry);
+            notifyFile();
             return;
         }
 
@@ -2373,12 +2455,14 @@ async function processFile(file, dateDir, date, company, type, files, processLog
 
         const submissionStatus = statusMap.get(file) || (invoiceNumber ? statusMap.get(invoiceNumber) : null);
 
-        const excelData = await readExcelWithLogging(filePath);
+        // Listing: cap rows + skip full-grid amount/currency scan (network folder × many files)
+        const excelData = await readExcelWithLogging(filePath, { maxSheetRows: 400 });
         const buyerInfo = extractBuyerInfo(excelData.dataWithHeaders);
         const supplierInfo = extractSupplierInfo(excelData.dataWithHeaders);
         const dates = extractDates(excelData.dataAsObjects);
-        const currencyInfo = extractCurrencyInfo(excelData.dataWithHeaders);
-        const totalAmount = extractTotalAmount(excelData.dataWithHeaders);
+        const listScanOpts = { skipFullGridScan: true };
+        const currencyInfo = extractCurrencyInfo(excelData.dataWithHeaders, listScanOpts);
+        const totalAmount = extractTotalAmount(excelData.dataWithHeaders, listScanOpts);
 
         ////console.log('Current Dates:', dates);
         const issueDate = dates.issueDate;
@@ -2432,6 +2516,7 @@ async function processFile(file, dateDir, date, company, type, files, processLog
     }
 
     processLog.details.push(logEntry);
+    notifyFile();
 }
 
 /**
@@ -2874,13 +2959,11 @@ router.post('/:fileName/submit-to-lhdn', auth.isApiAuthenticated, async (req, re
 
                 // Start polling for submission status in the background with proper interval
                 // This follows the LHDN SDK best practice for polling (3-5 second interval)
-                console.log(`Starting delayed polling for ${submissionUid} with 5 second initial delay`);
 
                 // Initial delay of 5 seconds before first poll as recommended by LHDN
                 setTimeout(() => {
                     pollSubmissionStatus(submissionUid, fileName, invoice_number, req, type, company, date)
                         .then(pollResult => {
-                            console.log(`Polling completed for ${submissionUid}:`, pollResult);
                         })
                         .catch(pollError => {
                             console.error(`Polling error for ${submissionUid}:`, pollError);
@@ -3618,7 +3701,6 @@ router.post('/:fileName/content', auth.isApiAuthenticated, async (req, res) => {
  * List all files with fixed paths (optimized version using hardcoded paths)
  */
 router.get('/list-fixed-paths', auth.isApiAuthenticated, async (req, res) => {
-    console.log('Starting list-fixed-paths endpoint');
     const processLog = {
         details: [],
         summary: { total: 0, valid: 0, invalid: 0, errors: 0 }
@@ -3629,12 +3711,8 @@ router.get('/list-fixed-paths', auth.isApiAuthenticated, async (req, res) => {
         const incomingPath = 'C:\\SFTPRoot_Consolidation\\Incoming\\PXC Branch';
         const outgoingPath = 'C:\\SFTPRoot_Consolidation\\Outgoing\\LHDN\\PXC';
 
-        console.log('Using fixed paths:');
-        console.log('- Incoming:', incomingPath);
-        console.log('- Outgoing:', outgoingPath);
 
         // Get the latest status update timestamp
-        console.log('Fetching latest status update');
         const latestStatusUpdate = await prisma.wP_OUTBOUND_STATUS.findFirst({
             select: {
                 updated_at: true
@@ -3643,10 +3721,8 @@ router.get('/list-fixed-paths', auth.isApiAuthenticated, async (req, res) => {
                 updated_at: 'desc'
             }
         });
-        console.log('Latest status update:', latestStatusUpdate);
 
         // Get existing submission statuses
-        console.log('Fetching submission statuses');
         const submissionStatuses = await prisma.wP_OUTBOUND_STATUS.findMany({
             select: {
                 id: true,
@@ -3690,7 +3766,6 @@ router.get('/list-fixed-paths', auth.isApiAuthenticated, async (req, res) => {
         const files = [];
 
         // Process incoming directory directly
-        console.log('Processing incoming directory');
         try {
             // For consolidated view, we don't need to process by type/company/date
             // Since files are directly in the Incoming directory
@@ -3701,7 +3776,6 @@ router.get('/list-fixed-paths', auth.isApiAuthenticated, async (req, res) => {
         }
 
         // Create a map for latest documents
-        console.log('Processing latest documents');
         const latestDocuments = new Map();
 
         files.forEach(file => {
@@ -3734,8 +3808,6 @@ router.get('/list-fixed-paths', auth.isApiAuthenticated, async (req, res) => {
         // Sort by modified time
         mergedFiles.sort((a, b) => new Date(b.modifiedTime) - new Date(a.modifiedTime));
 
-        console.log(`Found ${mergedFiles.length} files`);
-        console.log('Sending response');
         res.json({
             success: true,
             files: mergedFiles,
@@ -4063,13 +4135,11 @@ router.post('/:fileName/submit-to-lhdn-consolidated', auth.isApiAuthenticated, a
 
                 // Start polling for submission status in the background with proper interval
                 // This follows the LHDN SDK best practice for polling (3-5 second interval)
-                console.log(`Starting delayed polling for ${submissionUid} with 5 second initial delay`);
 
                 // Initial delay of 5 seconds before first poll as recommended by LHDN
                 setTimeout(() => {
                     pollSubmissionStatus(submissionUid, fileName, invoice_number, req, type, company, date)
                         .then(pollResult => {
-                            console.log(`Polling completed for ${submissionUid}:`, pollResult);
                         })
                         .catch(pollError => {
                             console.error(`Polling error for ${submissionUid}:`, pollError);
@@ -5270,7 +5340,6 @@ async function findConsolidatedFile(fileName) {
 // Manual status synchronization endpoint
 router.post('/sync-status', async (req, res) => {
     try {
-        console.log('Manual status synchronization requested');
 
         // Check if user is logged in
         if (!req.session?.user) {
@@ -5314,7 +5383,6 @@ router.post('/sync-status', async (req, res) => {
                     });
 
                     syncCount++;
-                    console.log(`Synced status for UUID ${inboundDoc.uuid}: ${inboundDoc.status}`);
                 }
             } catch (error) {
                 console.error(`Error syncing status for UUID ${inboundDoc.uuid}:`, error);
@@ -5322,7 +5390,6 @@ router.post('/sync-status', async (req, res) => {
             }
         }
 
-        console.log(`Status synchronization completed: ${syncCount} synced, ${errorCount} errors`);
 
         res.json({
             success: true,

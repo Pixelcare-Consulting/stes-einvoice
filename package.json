@@ -5,6 +5,7 @@
   "type": "commonjs",
   "scripts": {
     "test": "jest",
+    "inspect:outbound-excel": "node scripts/inspect-outbound-party-excel.js",
     "dev": "cross-env NODE_ENV=development EXCEL_DEBUG=false nodemon server.js --ignore-watch 'logs/' --ignore-watch '*.log' --ignore-watch 'generated/' --ignore-watch 'temp/' --ignore-watch 'excel/' --ignore-watch 'output/' --ignore-watch 'config/'",
     "start": "nodemon server.js --ignore-watch 'logs/' --ignore-watch '*.log' --ignore-watch 'generated/' --ignore-watch 'temp/' --ignore-watch 'excel/' --ignore-watch 'output/' --ignore-watch 'config/'",
     "pm2": "pm2 start server.js --name eInvoice",

@@ -85,12 +85,20 @@ app.set('views', path.join(__dirname, 'views'));
 app.use(express.json({limit: '50mb'}));
 app.use(express.urlencoded({limit: '50mb', extended: true}));
 
-// Request timeout middleware
+// Per-request socket inactivity timeout (handler may run a long time without writing).
+// Default 15 minutes; set HTTP_REQUEST_TIMEOUT_MS=0 to disable this callback only.
+// Also set HTTP_SERVER_SOCKET_MS on the listener (below). IIS/ARR: raise executionTimeout + requestTimeout.
+const httpRequestTimeoutMs = parseInt(process.env.HTTP_REQUEST_TIMEOUT_MS || '900000', 10);
 app.use((req, res, next) => {
-  req.setTimeout(30000, () => {
-    console.error('Request has timed out.');
-    res.status(503).send('Service temporarily unavailable. Please try again.');
-  });
+  if (httpRequestTimeoutMs > 0) {
+    req.setTimeout(httpRequestTimeoutMs, () => {
+      if (res.headersSent) return;
+      console.error('Request has timed out:', req.method, req.originalUrl || req.url);
+      res.status(503).send('Service temporarily unavailable. Please try again.');
+    });
+  } else {
+    req.setTimeout(0);
+  }
   next();
 });
 
@@ -245,6 +253,11 @@ const startServer = async () => {
       }
     });
 
+    const serverSocketMs = parseInt(process.env.HTTP_SERVER_SOCKET_MS || '900000', 10);
+    if (serverSocketMs > 0) {
+      httpServer.setTimeout(serverSocketMs);
+    }
+
     // Create HTTPS server if SSL certificates exist
     const sslPath = path.join(__dirname, 'ssl');
     if (fs.existsSync(path.join(sslPath, 'private.key')) && fs.existsSync(path.join(sslPath, 'certificate.crt'))) {
@@ -253,6 +266,9 @@ const startServer = async () => {
         cert: fs.readFileSync(path.join(sslPath, 'certificate.crt'))
       };
       httpsServer = https.createServer(httpsOptions, app);
+      if (serverSocketMs > 0) {
+        httpsServer.setTimeout(serverSocketMs);
+      }
     }
 
     // Start HTTP server with error handling
