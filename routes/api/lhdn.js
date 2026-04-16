@@ -21,6 +21,7 @@ const cache = new NodeCache({ stdTTL: 300 }); // 5 minutes in seconds
 
 // Database models
 const prisma = require('../../src/lib/prisma');
+const { WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS } = require('../../services/lhdn/wpInboundStatusSelect');
 const { LoggingService, LOG_TYPES, MODULES, ACTIONS, STATUS } = require('../../services/logging-prisma.service');
 
 // Helper function for delays
@@ -276,6 +277,7 @@ const fetchRecentDocuments = async (req) => {
 
         // First, check if we have data in the database
         const dbDocuments = await prisma.wP_INBOUND_STATUS.findMany({
+            select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
             orderBy: {
                 dateTimeReceived: 'desc'
             },
@@ -667,6 +669,7 @@ async function getCachedDocuments(req) {
                     console.log('Using database as primary data source due to useDatabase parameter');
                     // Get documents from database
                     const dbDocuments = await prisma.wP_INBOUND_STATUS.findMany({
+                        select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
                         orderBy: {
                             dateTimeReceived: 'desc'
                         },
@@ -792,6 +795,7 @@ async function getCachedDocuments(req) {
                 try {
                     console.log('Attempting final fallback to database...');
                     const fallbackDocuments = await prisma.wP_INBOUND_STATUS.findMany({
+                        select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
                         orderBy: {
                             dateTimeReceived: 'desc'
                         },
@@ -956,7 +960,8 @@ const generateResponseFile = async (item, req = null) => {
 
         // Always try to get inbound data first using Prisma
         const inboundDoc = await prisma.wP_INBOUND_STATUS.findUnique({
-            where: { uuid: item.uuid }
+            where: { uuid: item.uuid },
+            select: { typeName: true, internalId: true }
         });
 
         if (inboundDoc) {
@@ -1753,6 +1758,7 @@ router.get('/documents/recent', async (req, res) => {
             try {
                 // Get documents from database
                 const dbDocuments = await prisma.wP_INBOUND_STATUS.findMany({
+                    select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
                     orderBy: {
                         dateTimeReceived: 'desc'
                     },
@@ -1827,6 +1833,7 @@ router.get('/documents/recent', async (req, res) => {
                 try {
                     // Get documents from database
                     const dbDocuments = await prisma.wP_INBOUND_STATUS.findMany({
+                        select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
                         orderBy: {
                             dateTimeReceived: 'desc'
                         },
@@ -2090,6 +2097,7 @@ router.get('/documents/archive-staging', async (req, res) => {
 
         // Get all records from WP_INBOUND_STATUS table
         let archiveRecords = await prisma.wP_INBOUND_STATUS.findMany({
+            select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
             orderBy: {
                 dateTimeReceived: 'desc'
             }
@@ -2180,7 +2188,8 @@ router.get('/documents/archive-staging', async (req, res) => {
                 totalNetAmount: record.totalNetAmount,
                 totalPayableAmount: record.totalPayableAmount,
                 documentCurrency,
-                source: 'Archive Staging', // Mark as archive staging
+                /* DB-backed LHDN sync; label as LHDN so inbound filters match the UI */
+                source: 'LHDN',
                 last_sync_date: record.last_sync_date
             };
         }));
@@ -2317,7 +2326,8 @@ router.get('/documents/:uuid/validation-results', async (req, res) => {
 
         // First check if we have the validation results in the database
         const dbDocument = await prisma.wP_INBOUND_STATUS.findUnique({
-            where: { uuid }
+            where: { uuid },
+            select: { uuid: true, validationResults: true }
         });
 
         if (dbDocument && dbDocument.validationResults) {

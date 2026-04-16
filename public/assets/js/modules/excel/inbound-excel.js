@@ -280,6 +280,147 @@ class InvoiceTableManager {
         }
     }
 
+    /**
+     * Append Refresh button once per table DOM; bind delegated click once.
+     * Clears localStorage snapshot + forces server reload (fixes stale 6k+ row cache).
+     */
+    attachInboundRefreshOnce() {
+        if ($('.dataTables_length #refreshLHDNData').length === 0) {
+            $('.dataTables_length').append(
+                `<button type="button" id="refreshLHDNData" class="outbound-action-btn submit btn-sm ms-2">
+                    <i class="bi bi-arrow-clockwise me-1"></i>Refresh LHDN Data
+                    <small class="text-muted ms-1 refresh-timer" style="display: none;"></small>
+                </button>`
+            );
+        }
+        if (this._inboundRefreshBound) return;
+        this._inboundRefreshBound = true;
+        const self = this;
+        $(document).on('click', '#refreshLHDNData', async function () {
+            await self.handleInboundRefreshClick();
+        });
+    }
+
+    async handleInboundRefreshClick() {
+        const table = this.table;
+        const hasAjax = table && table.ajax && typeof table.ajax.reload === 'function';
+
+        if (!hasAjax) {
+            const button = $('#refreshLHDNData');
+            button.prop('disabled', true);
+            try {
+                localStorage.removeItem('inboundTableData');
+                localStorage.removeItem('lastDataUpdate');
+                window.forceRefreshLHDN = true;
+                await this.refreshCurrentDataSource();
+                ToastManager.show('Inbound data refreshed', 'success');
+            } catch (e) {
+                console.error(e);
+                ToastManager.show(e.message || 'Refresh failed', 'error');
+            } finally {
+                button.prop('disabled', false);
+            }
+            return;
+        }
+
+        if (this.checkDataFreshness()) {
+            const result = await Swal.fire({
+                title: 'Data is up to date',
+                text: 'The data was updated less than 15 minutes ago. Do you still want to refresh?',
+                icon: 'info',
+                showCancelButton: true,
+                confirmButtonText: 'Yes, refresh anyway',
+                cancelButtonText: 'No, keep current data',
+                confirmButtonColor: '#1e40af',
+                cancelButtonColor: '#dc3545'
+            });
+            if (!result.isConfirmed) {
+                return;
+            }
+        }
+
+        localStorage.removeItem('inboundTableData');
+        localStorage.removeItem('lastDataUpdate');
+        window.forceRefreshLHDN = true;
+
+        const button = $('#refreshLHDNData');
+        const loadingModal = document.getElementById('loadingModal');
+        const progressBar = document.querySelector('#loadingModal .progress-bar');
+        const statusText = document.getElementById('loadingStatus');
+        const detailsText = document.getElementById('loadingDetails');
+
+        try {
+            button.prop('disabled', true);
+            let backdrop = null;
+            if (loadingModal && progressBar && statusText) {
+                loadingModal.classList.add('show');
+                loadingModal.style.display = 'block';
+                document.body.classList.add('modal-open');
+                backdrop = document.createElement('div');
+                backdrop.className = 'modal-backdrop fade show';
+                document.body.appendChild(backdrop);
+                progressBar.style.width = '10%';
+                statusText.textContent = 'Connecting to LHDN server...';
+            }
+
+            const response = await fetch('/api/lhdn/documents/refresh', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' }
+            });
+
+            if (!response.ok) {
+                const errBody = await response.json().catch(() => ({}));
+                throw new Error(errBody.error?.message || errBody.message || 'Failed to refresh data');
+            }
+
+            if (progressBar && statusText) {
+                progressBar.style.width = '50%';
+                statusText.textContent = 'Refreshing data...';
+            }
+
+            await table.ajax.reload(null, false);
+
+            if (progressBar && statusText) {
+                progressBar.style.width = '100%';
+                statusText.textContent = 'Success! Your data is now up to date.';
+            }
+
+            const closeModal = () => {
+                if (loadingModal) {
+                    loadingModal.classList.remove('show');
+                    loadingModal.style.display = 'none';
+                }
+                document.body.classList.remove('modal-open');
+                if (backdrop && backdrop.parentNode) backdrop.remove();
+                if (progressBar) progressBar.style.width = '0%';
+                if (detailsText) detailsText.textContent = '';
+            };
+
+            setTimeout(() => {
+                closeModal();
+                ToastManager.show('Successfully fetched fresh data from LHDN', 'success');
+                this.startRefreshTimer();
+            }, loadingModal ? 800 : 0);
+        } catch (error) {
+            console.error('Error refreshing LHDN data:', error);
+            ToastManager.show(error.message || 'Unable to fetch fresh data from LHDN. Please try again.', 'error');
+            document.querySelectorAll('.modal-backdrop').forEach((el) => el.remove());
+            const loadingModalErr = document.getElementById('loadingModal');
+            if (loadingModalErr) {
+                loadingModalErr.classList.remove('show');
+                loadingModalErr.style.display = 'none';
+            }
+            document.body.classList.remove('modal-open');
+            try {
+                await table.ajax.reload(null, false);
+            } catch (e) {
+                console.error('Reload after refresh error failed:', e);
+            }
+        } finally {
+            $('#refreshLHDNData').prop('disabled', false);
+        }
+    }
+
     // New method with retry logic
     async initializeTableWithRetry(retryCount = 0) {
         const maxRetries = 3;
@@ -641,10 +782,10 @@ class InvoiceTableManager {
             scrollCollapse: true,
             autoWidth: false,
             pageLength: 10,
-            "order": [[ 6, 'desc' ]], // The 6 should be the index of your date column
+            "order": [[ 7, 'desc' ]], // Column 7 = DATE INFO
             "columnDefs": [
                 {
-                    "targets": 6, // The DATE INFO column index
+                    "targets": 7,
                     "type": "date"
                 },
             ],
@@ -687,6 +828,7 @@ class InvoiceTableManager {
                 self.updateCardTotals();
                 self.initializeFilters();
                 updateCharts(); // Update charts when table is first initialized
+                self.attachInboundRefreshOnce();
             }
         });
 
@@ -697,117 +839,6 @@ class InvoiceTableManager {
         this.initializeSelectAll();
         this.addExportButton();
         this.initializeTooltipsAndCopy();
-
-        // Add refresh button
-        const refreshButton = $(`
-            <button id="refreshLHDNData" class="outbound-action-btn submit btn-sm ms-2">
-                <i class="bi bi-arrow-clockwise me-1"></i>Refresh LHDN Data
-                <small class="text-muted ms-1 refresh-timer" style="display: none;"></small>
-            </button>
-        `);
-
-        $('.dataTables_length').append(refreshButton);
-
-        // Handle refresh button click
-        $('#refreshLHDNData').on('click', async () => {
-            try {
-                const button = $('#refreshLHDNData');
-
-                // For local data tables (archive), just refresh the current data source
-                if (this.currentDataSource === 'archive') {
-                    button.prop('disabled', true);
-                    button.html('<i class="bi bi-arrow-clockwise me-1 spin"></i>Refreshing...');
-
-                    await this.refreshCurrentDataSource();
-
-                    button.prop('disabled', false);
-                    button.html('<i class="bi bi-arrow-clockwise me-1"></i>Refresh LHDN Data');
-                    ToastManager.show('Archive data refreshed successfully', 'success');
-                    return;
-                }
-
-                // For live data, use the full refresh process
-                const loadingModal = document.getElementById('loadingModal');
-                const progressBar = document.querySelector('#loadingModal .progress-bar');
-                const statusText = document.getElementById('loadingStatus');
-                const detailsText = document.getElementById('loadingDetails');
-
-                if (this.checkDataFreshness() && !window.forceRefreshLHDN) {
-                    const result = await Swal.fire({
-                        title: 'Data is up to date',
-                        text: 'The data was updated less than 15 minutes ago. Do you still want to refresh?',
-                        icon: 'info',
-                        showCancelButton: true,
-                        confirmButtonText: 'Yes, refresh anyway',
-                        cancelButtonText: 'No, keep current data',
-                        confirmButtonColor: '#1e40af',
-                        cancelButtonColor: '#dc3545'
-                    });
-
-                    if (!result.isConfirmed) {
-                        return;
-                    }
-                }
-
-                button.prop('disabled', true);
-                loadingModal.classList.add('show');
-                loadingModal.style.display = 'block';
-                document.body.classList.add('modal-open');
-
-                const backdrop = document.createElement('div');
-                backdrop.className = 'modal-backdrop fade show';
-                document.body.appendChild(backdrop);
-
-                progressBar.style.width = '10%';
-                statusText.textContent = 'Connecting to LHDN server...';
-
-                // Call the new refresh endpoint
-                const response = await fetch('/api/lhdn/documents/refresh', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    }
-                });
-
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.error?.message || 'Failed to refresh data');
-                }
-
-                progressBar.style.width = '50%';
-                statusText.textContent = 'Refreshing data...';
-
-                // Force a fresh fetch from the API
-                window.forceRefreshLHDN = true;
-
-                // Clear the cache timestamp to force a fresh fetch
-                localStorage.removeItem('lastDataUpdate');
-
-                // Reload the table data - this won't work for local data tables
-                // So we need to refresh the current data source instead
-                await this.refreshCurrentDataSource();
-
-                progressBar.style.width = '100%';
-                statusText.textContent = 'Success! Your data is now up to date.';
-
-                setTimeout(() => {
-                    loadingModal.classList.remove('show');
-                    loadingModal.style.display = 'none';
-                    document.body.classList.remove('modal-open');
-                    backdrop.remove();
-                    progressBar.style.width = '0%';
-                    detailsText.textContent = '';
-                    ToastManager.show('Successfully fetched fresh data from LHDN', 'success');
-                    this.startRefreshTimer();
-                }, 1000);
-
-            } catch (error) {
-                console.error('Error refreshing LHDN data:', error);
-                ToastManager.show(error.message || 'Unable to fetch fresh data from LHDN. Please try again.', 'error');
-            } finally {
-                $('#refreshLHDNData').prop('disabled', false);
-            }
-        });
 
         this.startRefreshTimer();
     }
@@ -825,74 +856,67 @@ class InvoiceTableManager {
             ajax: {
                 url: '/api/lhdn/documents/archive-staging', // Use staging data by default to avoid rate limiting
                 method: 'GET',
+                cache: false,
                 data: function (d) {
-                    // Check if we should use cached data on page load
-                    const lastUpdate = localStorage.getItem('lastDataUpdate');
-                    const cachedData = localStorage.getItem('inboundTableData');
-                    const cacheValidTime = 15 * 60 * 1000; // 15 minutes
-
-                    if (lastUpdate && cachedData && !window.forceRefreshLHDN) {
-                        const now = new Date().getTime();
-                        const lastUpdateTime = parseInt(lastUpdate);
-
-                        // If cache is still valid and this is not a forced refresh
-                        if ((now - lastUpdateTime) < cacheValidTime) {
-                            d.useCache = true;
-                            console.log('Using cached data for table load');
-                        }
-                    }
-
-                    // Always include forceRefresh parameter
-                    d.forceRefresh = window.forceRefreshLHDN || false;
-                    // Add useDatabase parameter to ensure we get data even if API fails
+                    d._ts = Date.now();
                     d.useDatabase = true;
                     return d;
                 },
                 dataSrc: function(json) {
-                    let result = [];
+                    const lastUpdate = localStorage.getItem('lastDataUpdate');
+                    const cachedData = localStorage.getItem('inboundTableData');
+                    const cacheValidTime = 15 * 60 * 1000;
+                    const useClientCache =
+                        !window.forceRefreshLHDN &&
+                        lastUpdate &&
+                        cachedData &&
+                        Date.now() - parseInt(lastUpdate, 10) < cacheValidTime;
 
-                    // Check if we should use cached data
-                    if (json && json.useCache) {
-                        const cachedData = localStorage.getItem('inboundTableData');
-                        if (cachedData) {
-                            try {
-                                result = JSON.parse(cachedData);
-                                console.log("Using cached inbound data:", result.length, "records");
-                            } catch (e) {
-                                console.warn("Failed to parse cached data, fetching fresh data");
-                                result = json && json.result ? json.result : [];
-                            }
-                        } else {
+                    let result = [];
+                    if (useClientCache) {
+                        try {
+                            result = JSON.parse(cachedData);
+                            console.log('[Inbound] Using localStorage cache:', result.length, 'records');
+                        } catch (e) {
+                            console.warn('[Inbound] Bad cache JSON, using API response');
                             result = json && json.result ? json.result : [];
                         }
                     } else {
                         result = json && json.result ? json.result : [];
-
-                        // Save fresh data to cache
                         if (result && result.length > 0) {
                             try {
                                 localStorage.setItem('inboundTableData', JSON.stringify(result));
-                                localStorage.setItem('lastDataUpdate', new Date().getTime());
-                                console.log("Cached fresh inbound data:", result.length, "records");
+                                localStorage.setItem('lastDataUpdate', String(Date.now()));
+                                console.log('[Inbound] Cached fresh inbound data:', result.length, 'records');
                             } catch (e) {
-                                console.warn("Failed to cache data:", e);
+                                console.warn('Failed to cache inbound data:', e);
                             }
                         }
                     }
 
-                    console.log("Current Inbound Results: ", result);
-                    // [Trace] First row from backend — documentCurrency for Total Sales
+                    console.log('Current Inbound Results:', result && result.length);
                     if (result && result.length > 0) {
                         const first = result[0];
                         console.log('[Inbound dataSrc] First row keys:', Object.keys(first).join(', '), '| documentCurrency:', first.documentCurrency);
                     }
-                    // Reset the force refresh flag
+
                     window.forceRefreshLHDN = false;
 
-                    // Update totals and charts after data load
                     setTimeout(() => {
                         self.updateCardTotals();
                         updateCharts();
+                        if (
+                            self.table &&
+                            ($('#tableStartDate').val() ||
+                                $('#tableEndDate').val() ||
+                                $('#companyFilter').val() ||
+                                $('#minAmount').val() ||
+                                $('#maxAmount').val() ||
+                                $('#documentTypeFilter').val() ||
+                                $('#sourceFilter').val())
+                        ) {
+                            self.applyFilters();
+                        }
                     }, 100);
 
                     return result;
@@ -964,9 +988,14 @@ class InvoiceTableManager {
                         .catch(fallbackError => {
                             console.error('Error fetching fallback data:', fallbackError);
 
-                            // Try to use cached data as last resort
+                            const skipStaleCache = window.forceRefreshLHDN === true;
+                            if (skipStaleCache) {
+                                console.warn('[Inbound] Skipping localStorage cache fallback (user requested fresh data)');
+                                window.forceRefreshLHDN = false;
+                            }
+
                             const cachedData = localStorage.getItem('inboundTableData');
-                            if (cachedData) {
+                            if (cachedData && !skipStaleCache) {
                                 try {
                                     const parsedData = JSON.parse(cachedData);
                                     if (parsedData && parsedData.length > 0) {
@@ -1255,10 +1284,10 @@ class InvoiceTableManager {
             scrollCollapse: true,
             autoWidth: false,
             pageLength: 10,
-            "order": [[ 6, 'desc' ]], // The 6 should be the index of date column
+            "order": [[ 7, 'desc' ]], // Column 7 = DATE INFO (0: checkbox … 7: date)
             "columnDefs": [
                 {
-                    "targets": 6, // The DATE INFO column index
+                    "targets": 7,
                     "type": "date"
                 },
             ],
@@ -1301,6 +1330,7 @@ class InvoiceTableManager {
                 self.updateCardTotals();
                 self.initializeFilters();
                 updateCharts(); // Update charts when table is first initialized
+                self.attachInboundRefreshOnce();
             }
         });
 
@@ -1311,106 +1341,6 @@ class InvoiceTableManager {
         this.initializeSelectAll();
         this.addExportButton();
         this.initializeTooltipsAndCopy();
-
-        // Add refresh button
-        const refreshButton = $(`
-            <button id="refreshLHDNData" class="outbound-action-btn submit btn-sm ms-2">
-                <i class="bi bi-arrow-clockwise me-1"></i>Refresh LHDN Data
-                <small class="text-muted ms-1 refresh-timer" style="display: none;"></small>
-            </button>
-        `);
-
-        $('.dataTables_length').append(refreshButton);
-
-        // Handle refresh button click
-        $('#refreshLHDNData').on('click', async () => {
-            try {
-                const button = $('#refreshLHDNData');
-                const loadingModal = document.getElementById('loadingModal');
-                const progressBar = document.querySelector('#loadingModal .progress-bar');
-                const statusText = document.getElementById('loadingStatus');
-                const detailsText = document.getElementById('loadingDetails');
-
-                if (this.checkDataFreshness() && !window.forceRefreshLHDN) {
-                    const result = await Swal.fire({
-                        title: 'Data is up to date',
-                        text: 'The data was updated less than 15 minutes ago. Do you still want to refresh?',
-                        icon: 'info',
-                        showCancelButton: true,
-                        confirmButtonText: 'Yes, refresh anyway',
-                        cancelButtonText: 'No, keep current data',
-                        confirmButtonColor: '#1e40af',
-                        cancelButtonColor: '#dc3545'
-                    });
-
-                    if (!result.isConfirmed) {
-                        return;
-                    }
-                }
-
-                button.prop('disabled', true);
-                loadingModal.classList.add('show');
-                loadingModal.style.display = 'block';
-                document.body.classList.add('modal-open');
-
-                const backdrop = document.createElement('div');
-                backdrop.className = 'modal-backdrop fade show';
-                document.body.appendChild(backdrop);
-
-                progressBar.style.width = '10%';
-                statusText.textContent = 'Connecting to LHDN server...';
-
-                // Call the new refresh endpoint
-                const response = await fetch('/api/lhdn/documents/refresh', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    }
-                });
-
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.error?.message || 'Failed to refresh data');
-                }
-
-                progressBar.style.width = '50%';
-                statusText.textContent = 'Refreshing data...';
-
-                // Force a fresh fetch from the API
-                window.forceRefreshLHDN = true;
-
-                // Clear the cache timestamp to force a fresh fetch
-                localStorage.removeItem('lastDataUpdate');
-
-                // Reload the table data - check if table has AJAX capability
-                if (this.table.ajax && this.table.ajax.reload) {
-                    await this.table.ajax.reload(null, false);
-                } else {
-                    // For local data tables, refresh the current data source
-                    await this.refreshCurrentDataSource();
-                }
-
-                progressBar.style.width = '100%';
-                statusText.textContent = 'Success! Your data is now up to date.';
-
-                setTimeout(() => {
-                    loadingModal.classList.remove('show');
-                    loadingModal.style.display = 'none';
-                    document.body.classList.remove('modal-open');
-                    backdrop.remove();
-                    progressBar.style.width = '0%';
-                    detailsText.textContent = '';
-                    ToastManager.show('Successfully fetched fresh data from LHDN', 'success');
-                    this.startRefreshTimer();
-                }, 1000);
-
-            } catch (error) {
-                console.error('Error refreshing LHDN data:', error);
-                ToastManager.show(error.message || 'Unable to fetch fresh data from LHDN. Please try again.', 'error');
-            } finally {
-                $('#refreshLHDNData').prop('disabled', false);
-            }
-        });
 
         this.startRefreshTimer();
     }
@@ -2249,7 +2179,6 @@ class InvoiceTableManager {
     }
 
     applyFilters() {
-        const self = this;
         const table = this.table;
 
         // Remove any existing custom filter - store the filter function for proper removal
@@ -2308,64 +2237,84 @@ class InvoiceTableManager {
         // Update active filters display
         this.updateActiveFilterTags(activeFilters);
 
-        // Add custom filtering function
-        const customInboundFilterFunction = function customInboundFilter(settings, searchData, index, rowData) {
-                let showRow = true;
+        const parseInboundDate = (v) => {
+            if (v == null || v === '') return null;
+            const d = v instanceof Date ? v : new Date(v);
+            return isNaN(d.getTime()) ? null : d;
+        };
 
-                // Date Range Filter - Use raw data instead of rendered HTML
-                if (startDate || endDate) {
-                    // Get the actual date from rowData
-                    const rowDate = rowData.dateTimeValidated ? new Date(rowData.dateTimeValidated) : null;
-                    
-                    if (rowDate && !isNaN(rowDate.getTime())) {
-                        rowDate.setHours(0, 0, 0, 0); // Set to start of day for comparison
+        /** Prefer validation date; fall back to received/issued so range filters match more rows */
+        const getRowDateForFilter = (row) => {
+            if (!row || typeof row !== 'object') return null;
+            return (
+                parseInboundDate(row.dateTimeValidated) ||
+                parseInboundDate(row.dateTimeReceived) ||
+                parseInboundDate(row.dateTimeIssued)
+            );
+        };
 
-                        if (startDate) {
-                            const startDateTime = new Date(startDate);
-                            startDateTime.setHours(0, 0, 0, 0);
-                            if (rowDate < startDateTime) showRow = false;
-                        }
+        const customInboundFilterFunction = function (settings, _data, dataIndex) {
+            const api = new $.fn.dataTable.Api(settings);
+            const rowData = api.row(dataIndex).data();
+            if (!rowData || typeof rowData !== 'object') return true;
 
-                        if (endDate) {
-                            const endDateTime = new Date(endDate);
-                            endDateTime.setHours(23, 59, 59, 999);
-                            if (rowDate > endDateTime) showRow = false;
-                        }
-                    } else {
-                        // If no valid date, hide row when filtering by date
-                        if (startDate || endDate) showRow = false;
+            let showRow = true;
+
+            if (startDate || endDate) {
+                const rowDate = getRowDateForFilter(rowData);
+                if (rowDate) {
+                    const rd = new Date(rowDate);
+                    rd.setHours(0, 0, 0, 0);
+                    if (startDate) {
+                        const startDateTime = new Date(startDate);
+                        startDateTime.setHours(0, 0, 0, 0);
+                        if (rd < startDateTime) showRow = false;
                     }
-                }
-
-                // Amount Range Filter
-                const amountStr = searchData[10].replace(/[^\d.-]/g, ''); // TOTAL AMOUNT column
-                const amount = parseFloat(amountStr) || 0;
-                if (amount < minAmount || amount > maxAmount) showRow = false;
-
-                // Company Filter
-                if (companyFilter) {
-                    const supplierName = searchData[5].toLowerCase(); // SUPPLIER column
-                    const receiverName = searchData[6].toLowerCase(); // RECEIVER column
-                    if (!supplierName.includes(companyFilter.toLowerCase()) &&
-                        !receiverName.includes(companyFilter.toLowerCase())) {
-                        showRow = false;
+                    if (endDate) {
+                        const endDateTime = new Date(endDate);
+                        endDateTime.setHours(23, 59, 59, 999);
+                        if (rd > endDateTime) showRow = false;
                     }
+                } else if (startDate || endDate) {
+                    showRow = false;
                 }
+            }
 
-                // Document Type Filter
-                if (typeFilter) {
-                    const docTypeCell = $(table.cell(index, 4).node()).find('.badge-document-type').text().trim();
-                    if (!docTypeCell.includes(typeFilter)) showRow = false;
+            const rawAmount =
+                rowData.totalPayableAmount ??
+                rowData.totalSales ??
+                rowData.totalNetAmount ??
+                0;
+            const amount = parseFloat(rawAmount) || 0;
+            if (amount < minAmount || amount > maxAmount) showRow = false;
+
+            if (companyFilter) {
+                const cf = companyFilter.toLowerCase();
+                const sup = String(rowData.issuerName || rowData.supplierName || '').toLowerCase();
+                const rec = String(rowData.receiverName || '').toLowerCase();
+                if (!sup.includes(cf) && !rec.includes(cf)) showRow = false;
+            }
+
+            if (typeFilter) {
+                const tn = String(rowData.typeName || '').trim();
+                if (!tn.includes(typeFilter)) showRow = false;
+            }
+
+            if (sourceFilter) {
+                const src = String(rowData.source || '').trim();
+                const needle = sourceFilter.trim().toLowerCase();
+                if (needle === 'lhdn') {
+                    const ok =
+                        !src ||
+                        ['lhdn', 'api', 'database', 'archive staging'].includes(src.toLowerCase());
+                    if (!ok) showRow = false;
+                } else if (!src.toLowerCase().includes(needle)) {
+                    showRow = false;
                 }
+            }
 
-                // Source Filter
-                if (sourceFilter) {
-                    const source = searchData[8].trim(); // SOURCE column
-                    if (!source.includes(sourceFilter)) showRow = false;
-                }
-
-                return showRow;
-            };
+            return showRow;
+        };
         
         // Store globally for removal
         window.customInboundFilterFunction = customInboundFilterFunction;
@@ -2408,12 +2357,8 @@ class InvoiceTableManager {
     }
 
     resetFilters() {
-        // Reset all dropdown filters
         $('.filter-select').val('');
-
-        // Reset date filters
-        $('#start-date-filter').val('');
-        $('#end-date-filter').val('');
+        $('#tableStartDate, #tableEndDate').val('');
 
         // Redraw the table with no filters
         this.table.draw();

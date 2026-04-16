@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const prisma = require('../../src/lib/prisma');
+const { WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS } = require('../../services/lhdn/wpInboundStatusSelect');
 const { auth } = require('../../middleware/index-prisma');
 const { getTokenSession } = require('../../services/token-prisma.service');
 const axios = require('axios');
@@ -162,6 +163,7 @@ router.get('/documents/recent', async (req, res) => {
 
     // Get recent documents from WP_INBOUND_STATUS
     const documents = await prisma.wP_INBOUND_STATUS.findMany({
+      select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS,
       where: {
         receiverId: user.TIN // Filter by user's TIN
       },

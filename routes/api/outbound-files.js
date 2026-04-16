@@ -1227,7 +1227,8 @@ async function autoSyncWithInbound() {
                             // WP_INBOUND_STATUS doesn't have invoice_number field, so we'll match by uuid only
                             // If needed, we can add more matching criteria based on other fields
                         ]
-                    }
+                    },
+                    select: { status: true, uuid: true }
                 });
 
                 if (inboundRecord) {
