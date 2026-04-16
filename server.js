@@ -126,14 +126,15 @@ app.use(session({
     ...serverConfig.sessionConfig.cookie,
     secure: process.env.SECURE_COOKIE === 'true',
     sameSite: 'lax',
-    maxAge: authConfig.session.timeout,
+    // Must match authConfig.session.cookie.maxAge — do NOT use session.timeout (was 30m and caused sudden logouts)
+    maxAge: authConfig.session.cookie.maxAge,
     rolling: true,
     httpOnly: true   // Ensure cookies are HTTP only
   },
   resave: true,
   saveUninitialized: true,
   store: new PrismaSessionStore({
-    ttl: authConfig.session.timeout / 1000, // Convert from ms to seconds
+    ttl: Math.floor(authConfig.session.cookie.maxAge / 1000),
     tableName: 'Session'
   })
 }));

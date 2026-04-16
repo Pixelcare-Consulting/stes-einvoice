@@ -1061,14 +1061,15 @@
                     </div>
                     <div class="text-muted" id="loadingStatus">Preparing to fetch your documents...</div>
                     <div class="small text-muted mt-2" id="loadingDetails"></div>
+                    <div id="loadingProgressLog" class="text-start small mt-2 mb-0 text-secondary" style="display: none; max-height: 220px; overflow-y: auto; white-space: pre-wrap; font-family: ui-monospace, system-ui, monospace; background: #f8f9fa; padding: 10px; border-radius: 6px; border: 1px solid #e9ecef; font-size: 11px; line-height: 1.35;"></div>
                 </div>
             </div>
         </div>
     </div>
 </div>
 
-<!-- Loading Modal -->
-<div class="modal fade" id="loadingModal" tabindex="-1" aria-labelledby="loadingModalLabel" aria-hidden="true">
+<!-- Loading Modal (secondary; avoid duplicate id with primary #loadingModal above) -->
+<div class="modal fade" id="loadingModalSecondary" tabindex="-1" aria-labelledby="loadingModalLabel" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content">
             <div class="modal-body p-4">

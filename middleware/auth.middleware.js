@@ -324,7 +324,7 @@ const authMiddleware = (req, res, next) => {
 
       // If session is about to expire (less than 2 minutes), extend it
       if (timeRemaining < 120000) {
-        req.session.cookie.maxAge = authConfig.session.timeout;
+        req.session.cookie.maxAge = authConfig.session.cookie.maxAge;
         if (isImportantPath(req.path)) {
           console.log(`Extended session for user ${req.session.user.username} - was about to expire in ${Math.floor(timeRemaining / 1000)} seconds`);
         }
@@ -530,7 +530,7 @@ async function isApiAuthenticated(req, res, next) {
 
       // If session is about to expire (less than 2 minutes), extend it
       if (timeRemaining < 120000) {
-        req.session.cookie.maxAge = authConfig.session.timeout;
+        req.session.cookie.maxAge = authConfig.session.cookie.maxAge;
         // Only log session extensions for important paths
         if (isImportantPath(req.path)) {
           console.log(`Extended session for user ${req.session.user.username} - was about to expire in ${Math.floor(timeRemaining / 1000)} seconds`);

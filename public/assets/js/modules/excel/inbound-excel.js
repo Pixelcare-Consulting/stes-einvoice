@@ -348,10 +348,46 @@ class InvoiceTableManager {
         const progressBar = document.querySelector('#loadingModal .progress-bar');
         const statusText = document.getElementById('loadingStatus');
         const detailsText = document.getElementById('loadingDetails');
+        const progressLogEl = document.getElementById('loadingProgressLog');
+
+        const progressToken =
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `p-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+        let progressEs = null;
+
+        const resetProgressLog = () => {
+            if (progressLogEl) {
+                progressLogEl.textContent = '';
+                progressLogEl.style.display = 'none';
+            }
+        };
+
+        const appendProgressLine = (line, level = 'info') => {
+            if (!progressLogEl) {
+                return;
+            }
+            progressLogEl.style.display = 'block';
+            const ts = new Date().toLocaleTimeString();
+            const prefix = level === 'warn' ? '⚠ ' : level === 'error' ? '✗ ' : '';
+            progressLogEl.textContent +=
+                (progressLogEl.textContent ? '\n' : '') + `[${ts}] ${prefix}${line}`;
+            progressLogEl.scrollTop = progressLogEl.scrollHeight;
+            if (statusText) {
+                statusText.textContent = line;
+            }
+            if (progressBar) {
+                const lines = progressLogEl.textContent.split('\n').length;
+                const pct = Math.min(92, 18 + Math.min(lines * 2, 55));
+                progressBar.style.width = `${pct}%`;
+            }
+        };
 
         try {
             button.prop('disabled', true);
             let backdrop = null;
+            resetProgressLog();
             if (loadingModal && progressBar && statusText) {
                 loadingModal.classList.add('show');
                 loadingModal.style.display = 'block';
@@ -359,13 +395,48 @@ class InvoiceTableManager {
                 backdrop = document.createElement('div');
                 backdrop.className = 'modal-backdrop fade show';
                 document.body.appendChild(backdrop);
-                progressBar.style.width = '10%';
+                progressBar.style.width = '12%';
                 statusText.textContent = 'Connecting to LHDN server...';
+                if (detailsText) {
+                    detailsText.textContent = 'Live backend steps appear below.';
+                }
+                appendProgressLine('Opening progress stream…', 'info');
+            }
+
+            if (typeof EventSource !== 'undefined') {
+                progressEs = new EventSource(
+                    '/api/lhdn/documents/refresh-progress?token=' + encodeURIComponent(progressToken)
+                );
+                progressEs.onmessage = (ev) => {
+                    let data;
+                    try {
+                        data = JSON.parse(ev.data);
+                    } catch {
+                        return;
+                    }
+                    if (data.type === 'line' && data.message) {
+                        appendProgressLine(data.message, data.level || 'info');
+                    }
+                    if (data.type === 'done') {
+                        if (progressEs) {
+                            progressEs.close();
+                            progressEs = null;
+                        }
+                    }
+                };
+                progressEs.onerror = () => {
+                    if (progressEs) {
+                        progressEs.close();
+                        progressEs = null;
+                    }
+                };
             }
 
             const response = await fetch('/api/lhdn/documents/refresh', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' }
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ progressToken })
             });
 
             if (!response.ok) {
@@ -374,8 +445,8 @@ class InvoiceTableManager {
             }
 
             if (progressBar && statusText) {
-                progressBar.style.width = '50%';
-                statusText.textContent = 'Refreshing data...';
+                progressBar.style.width = '88%';
+                statusText.textContent = 'Refreshing table from server...';
             }
 
             await table.ajax.reload(null, false);
@@ -394,6 +465,11 @@ class InvoiceTableManager {
                 if (backdrop && backdrop.parentNode) backdrop.remove();
                 if (progressBar) progressBar.style.width = '0%';
                 if (detailsText) detailsText.textContent = '';
+                resetProgressLog();
+                if (progressEs) {
+                    progressEs.close();
+                    progressEs = null;
+                }
             };
 
             setTimeout(() => {
@@ -403,6 +479,13 @@ class InvoiceTableManager {
             }, loadingModal ? 800 : 0);
         } catch (error) {
             console.error('Error refreshing LHDN data:', error);
+            if (progressEs) {
+                progressEs.close();
+                progressEs = null;
+            }
+            if (progressLogEl) {
+                appendProgressLine(error.message || String(error), 'error');
+            }
             ToastManager.show(error.message || 'Unable to fetch fresh data from LHDN. Please try again.', 'error');
             document.querySelectorAll('.modal-backdrop').forEach((el) => el.remove());
             const loadingModalErr = document.getElementById('loadingModal');

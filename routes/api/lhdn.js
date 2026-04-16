@@ -22,6 +22,7 @@ const cache = new NodeCache({ stdTTL: 300 }); // 5 minutes in seconds
 // Database models
 const prisma = require('../../src/lib/prisma');
 const { WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS } = require('../../services/lhdn/wpInboundStatusSelect');
+const inboundRefreshProgress = require('../../services/lhdn/inboundRefreshProgress');
 const { LoggingService, LOG_TYPES, MODULES, ACTIONS, STATUS } = require('../../services/logging-prisma.service');
 
 // Helper function for delays
@@ -135,6 +136,19 @@ async function filterPinnacleOnlyInbound(documents, req) {
         if (!isOurIssuer) return true;
         return outboundUuids.has(doc.uuid);
     });
+}
+
+/** Submission UIDs we actually submitted (WP_OUTBOUND_STATUS). GetSubmission only works for our batches — not suppliers' inbound batches (those return HTTP 404). */
+async function getOutboundSubmissionUidSet() {
+    try {
+        const rows = await prisma.wP_OUTBOUND_STATUS.findMany({
+            select: { submissionUid: true }
+        });
+        return new Set(rows.map((r) => r.submissionUid).filter(Boolean));
+    } catch (e) {
+        console.warn('[getOutboundSubmissionUidSet]', e.message);
+        return new Set();
+    }
 }
 
 // Enhanced delay function with exponential backoff
@@ -263,8 +277,20 @@ function getPortalUrl(environment) {
 }
 
 // Enhanced document fetching function with smart caching
-const fetchRecentDocuments = async (req) => {
+const fetchRecentDocuments = async (req, options = {}) => {
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+    const prog = (msg, level = 'info') => {
+        if (onProgress) {
+            try {
+                onProgress(msg, level);
+            } catch {
+                /* ignore progress errors */
+            }
+        }
+    };
+
     console.log('Starting enhanced document fetch process...');
+    prog('Starting document fetch from LHDN...');
 
     try {
         // Get LHDN configuration
@@ -274,6 +300,7 @@ const fetchRecentDocuments = async (req) => {
             baseUrl: lhdnConfig.baseUrl,
             timeout: lhdnConfig.timeout
         });
+        prog(`LHDN environment: ${lhdnConfig.environment}; ${lhdnConfig.baseUrl}`);
 
         // First, check if we have data in the database
         const dbDocuments = await prisma.wP_INBOUND_STATUS.findMany({
@@ -287,6 +314,7 @@ const fetchRecentDocuments = async (req) => {
         // If we have database records, use them as the initial data source
         if (dbDocuments && dbDocuments.length > 0) {
             console.log(`Found ${dbDocuments.length} documents in database`);
+            prog(`Found ${dbDocuments.length} document(s) in local database`);
 
             // Check if we need to refresh from API
             const lastSyncedDocument = await prisma.wP_INBOUND_STATUS.findFirst({
@@ -307,6 +335,10 @@ const fetchRecentDocuments = async (req) => {
                 const timeSinceLastSync = currentTime - new Date(lastSyncedDocument.last_sync_date);
                 if (timeSinceLastSync < syncThreshold) {
                     console.log('Using database records - last sync was', Math.round(timeSinceLastSync/1000/60), 'minutes ago');
+                    prog(
+                        `Using cached database data (last sync ${Math.round(timeSinceLastSync / 1000 / 60)} min ago). API call skipped.`,
+                        'info'
+                    );
                     return {
                         result: dbDocuments,
                         cached: true,
@@ -317,13 +349,16 @@ const fetchRecentDocuments = async (req) => {
 
             // If we're here, we need to refresh from API but still have DB records as fallback
             console.log('Database records exist but need refresh from API');
+            prog('Database has records; requesting fresh data from LHDN API...');
         } else {
             console.log('No documents found in database, will fetch from API');
+            prog('No local records yet; fetching from LHDN API...');
         }
 
         // Attempt to fetch from API
         try {
             console.log('Fetching fresh data from LHDN API...');
+            prog('Calling LHDN GET /documents/recent (paginated)...');
             const documents = [];
             let pageNo = 1;
             const pageSize = 100; // MyInvois recommended page size
@@ -453,6 +488,7 @@ const fetchRecentDocuments = async (req) => {
                         console.log(`Mapped ${mappedDocuments.length} documents from API response`);
                         documents.push(...mappedDocuments);
                         console.log(`Successfully fetched page ${pageNo} with ${mappedDocuments.length} documents`);
+                        prog(`Downloaded page ${pageNo}/${pagination?.totalPages ?? '?'}: ${mappedDocuments.length} document(s)`);
 
                         // Check if we have more pages based on pagination info
                         if (pagination) {
@@ -569,28 +605,49 @@ const fetchRecentDocuments = async (req) => {
 
             const filtered = await filterPinnacleOnlyInbound(documents, req);
             console.log(`Fetch complete. Total documents retrieved: ${filtered.length}`);
+            prog(`Fetch complete: ${filtered.length} document(s) after inbound filters (from ${documents.length} raw row(s))`);
 
             // Save the fetched documents to database
-            await saveInboundStatus({ result: filtered }, req);
+            await saveInboundStatus({ result: filtered }, req, { onProgress });
 
-            // If we have submission UIDs, poll their status
+            // Poll only *our* submission batches (outbound). Counterparty submission UIDs on inbound docs return 404 from GetSubmission.
             const uniqueSubmissionUids = [...new Set(filtered.map(doc => doc.submissionUid).filter(Boolean))];
-            if (uniqueSubmissionUids.length > 0) {
-                console.log(`Found ${uniqueSubmissionUids.length} unique submission UIDs to poll`);
+            const ourSubmissionUids = await getOutboundSubmissionUidSet();
+            const toPoll = uniqueSubmissionUids.filter((uid) => ourSubmissionUids.has(uid));
+            const skippedPoll = uniqueSubmissionUids.length - toPoll.length;
 
-                // Poll each submission in sequence to avoid rate limiting
-                for (const submissionUid of uniqueSubmissionUids) {
+            if (skippedPoll > 0) {
+                console.log(
+                    `Skipping ${skippedPoll} submission UID(s) not in our outbound table (GetSubmission would 404 for other parties' batches).`
+                );
+                prog(
+                    `Skipped ${skippedPoll} submission UID(s) not owned by us (inbound-only / supplier batches — status already comes from GET /documents/recent).`,
+                    'info'
+                );
+            }
+
+            if (toPoll.length > 0) {
+                console.log(`Polling ${toPoll.length} of our submission UID(s) (max 5 attempts each)`);
+                prog(`Polling ${toPoll.length} of our submission batch(es) for status updates...`);
+
+                for (const submissionUid of toPoll) {
                     try {
                         console.log(`Polling submission status for: ${submissionUid}`);
-                        await pollSubmissionStatus(submissionUid, 5); // Limit to 5 attempts for background polling
+                        await pollSubmissionStatus(submissionUid, 5, onProgress); // Limit to 5 attempts for background polling
                     } catch (pollError) {
                         console.error(`Error polling submission ${submissionUid}:`, pollError);
-                        // Continue with next submission even if this one fails
+                        prog(`Polling submission error (${submissionUid}): ${pollError.message || pollError}`, 'warn');
                     }
 
-                    // Add a small delay between submissions to avoid rate limiting
                     await delay(1000);
                 }
+            } else if (uniqueSubmissionUids.length > 0) {
+                prog(
+                    'No submission batches to poll (all UIDs are from other parties; document status is already in the recent-documents response).',
+                    'info'
+                );
+            } else {
+                prog('No submission UIDs on this import.');
             }
 
             // Log successful document fetch
@@ -630,6 +687,10 @@ const fetchRecentDocuments = async (req) => {
             // If we have database records, use them as fallback
             if (dbDocuments && dbDocuments.length > 0) {
                 console.log(`Using ${dbDocuments.length} database records as fallback`);
+                prog(
+                    `LHDN API failed; using ${dbDocuments.length} local record(s) as fallback. (${error.message})`,
+                    'warn'
+                );
                 const filtered = await filterPinnacleOnlyInbound(dbDocuments, req);
                 return {
                     result: filtered,
@@ -1154,7 +1215,23 @@ const generateResponseFile = async (item, req = null) => {
 };
 
 // Enhanced save to database function
-const saveInboundStatus = async (data, req = null) => {
+const saveInboundStatus = async (data, req = null, options = {}) => {
+    const { onProgress, quiet = false } = options;
+    /** When `quiet` is true (nested save), only `always` lines are emitted — none by default. */
+    const prog = (msg, level = 'info', always = false) => {
+        if (typeof onProgress !== 'function') {
+            return;
+        }
+        if (quiet && !always) {
+            return;
+        }
+        try {
+            onProgress(msg, level);
+        } catch {
+            /* ignore */
+        }
+    };
+
     if (!data.result || !Array.isArray(data.result)) {
         console.warn("No valid data to process");
         await LoggingService.log({
@@ -1180,6 +1257,7 @@ const saveInboundStatus = async (data, req = null) => {
     }
 
     console.log(`Processing ${batches.length} batches of ${batchSize} documents each`);
+    prog(`Saving ${data.result.length} document(s) in ${batches.length} batch(es) to database...`, 'info', true);
 
     // Log the start of batch processing
     await LoggingService.log({
@@ -1203,7 +1281,9 @@ const saveInboundStatus = async (data, req = null) => {
     let documentCurrencySkippedLog = false;
 
     // Process batches sequentially to reduce concurrency
-    for (const batch of batches) {
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+        const batch = batches[batchIndex];
+        prog(`Database write batch ${batchIndex + 1} of ${batches.length} (${batch.length} document(s))...`);
         // Process documents in smaller chunks to reduce deadlock probability
         const chunkSize = 10;
         for (let i = 0; i < batch.length; i += chunkSize) {
@@ -1268,7 +1348,8 @@ const saveInboundStatus = async (data, req = null) => {
                         await prisma.wP_INBOUND_STATUS.upsert({
                             where: { uuid: item.uuid },
                             update: updatePayload,
-                            create: createPayload
+                            create: createPayload,
+                            select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS
                         });
                     } catch (prismaErr) {
                         // Deployed Prisma client may not include documentCurrency (schema + generate not yet run). Retry without it.
@@ -1278,7 +1359,8 @@ const saveInboundStatus = async (data, req = null) => {
                             await prisma.wP_INBOUND_STATUS.upsert({
                                 where: { uuid: item.uuid },
                                 update: updateWithout,
-                                create: createWithout
+                                create: createWithout,
+                                select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS
                             });
                             if (!documentCurrencySkippedLog) {
                                 console.warn('[saveInboundStatus] Prisma client does not include documentCurrency. Run: 1) pnpm prisma migrate deploy 2) pnpm prisma generate 3) restart app. documentCurrency will not be persisted until then.');
@@ -1372,6 +1454,11 @@ const saveInboundStatus = async (data, req = null) => {
     }
 
     console.log(`Save operation completed. Success: ${successCount}, Errors: ${errorCount}`);
+    prog(
+        `Database save done: ${successCount} saved, ${errorCount} error(s)`,
+        errorCount > 0 ? 'warn' : 'info',
+        true
+    );
 
     return {
         successCount,
@@ -1398,13 +1485,25 @@ const requestLogger = async (req, _res, next) => {
 };
 
 // Function to poll submission status using GetSubmission API
-const pollSubmissionStatus = async (submissionUid, maxAttempts = 10) => {
+const pollSubmissionStatus = async (submissionUid, maxAttempts = 10, onProgress = null) => {
+    const prog = (msg, level = 'info') => {
+        if (typeof onProgress !== 'function') {
+            return;
+        }
+        try {
+            onProgress(msg, level);
+        } catch {
+            /* ignore */
+        }
+    };
+
     try {
         if (!submissionUid) {
             throw new Error('Submission UID is required for polling');
         }
 
         console.log(`Starting to poll submission status for: ${submissionUid}`);
+        prog(`GetSubmission: ${submissionUid} (up to ${maxAttempts} attempt(s))`);
 
         // Get LHDN configuration
         const lhdnConfig = await getLHDNConfig();
@@ -1506,6 +1605,7 @@ const pollSubmissionStatus = async (submissionUid, maxAttempts = 10) => {
                 if (submissionStatus.overallStatus && submissionStatus.overallStatus.toLowerCase() !== 'in progress') {
                     inProgress = false;
                     console.log(`Submission ${submissionUid} completed with status: ${submissionStatus.overallStatus}`);
+                    prog(`Submission ${submissionUid} finished: ${submissionStatus.overallStatus}`);
 
                     // Process documents in the submission
                     if (submissionStatus.documentSummary && Array.isArray(submissionStatus.documentSummary)) {
@@ -1536,7 +1636,7 @@ const pollSubmissionStatus = async (submissionUid, maxAttempts = 10) => {
                                 totalNetAmount: doc.totalNetAmount,
                                 totalPayableAmount: doc.totalPayableAmount
                             }))
-                        });
+                        }, null, { onProgress, quiet: true });
                     }
 
                     return {
@@ -1548,12 +1648,35 @@ const pollSubmissionStatus = async (submissionUid, maxAttempts = 10) => {
                 }
 
                 console.log(`Submission ${submissionUid} still in progress (attempt ${attempts}/${maxAttempts}), waiting...`);
+                prog(`Submission ${submissionUid} still in progress — attempt ${attempts}/${maxAttempts}, waiting 5s...`);
 
                 // Wait for 5 seconds between polling attempts (as recommended by LHDN)
                 await delay(5000);
 
             } catch (error) {
+                const httpStatus = error.response?.status;
+                if (httpStatus === 404) {
+                    console.warn(
+                        `[pollSubmissionStatus] GetSubmission 404 for ${submissionUid} — not found or not accessible with this token (no retry).`
+                    );
+                    prog(
+                        `GetSubmission ${submissionUid}: HTTP 404 — not found (wrong owner, expired batch, or environment mismatch).`,
+                        'warn'
+                    );
+                    return {
+                        success: false,
+                        status: 'not_found',
+                        message: 'Submission not found (404)',
+                        submissionUid
+                    };
+                }
+
                 console.error(`Error polling submission status (attempt ${attempts}/${maxAttempts}):`, error.message);
+                prog(
+                    `GetSubmission ${submissionUid} error (attempt ${attempts}/${maxAttempts}): ${error.message}` +
+                        (httpStatus ? ` [HTTP ${httpStatus}]` : ''),
+                    'warn'
+                );
 
                 // If we get a rate limit error, wait longer
                 if (error.response?.status === 429) {
@@ -1570,6 +1693,7 @@ const pollSubmissionStatus = async (submissionUid, maxAttempts = 10) => {
         // If we've reached max attempts and still in progress
         if (inProgress) {
             console.log(`Reached maximum polling attempts (${maxAttempts}) for submission ${submissionUid}`);
+            prog(`Submission ${submissionUid}: max polling attempts reached (${maxAttempts})`, 'warn');
             return {
                 success: false,
                 status: 'timeout',
@@ -2428,7 +2552,8 @@ router.get('/documents/:uuid/validation-results', async (req, res) => {
                     where: { uuid },
                     data: {
                         validationResults: JSON.stringify(processedValidationResults)
-                    }
+                    },
+                    select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS
                 });
                 console.log(`[${requestId}] Saved validation results to database for document: ${uuid}`);
             } catch (dbError) {
@@ -2697,12 +2822,38 @@ router.get('/sync', async (req, res) => {
         }
 });
 
+// Live progress stream for POST /documents/refresh (SSE). Open EventSource first; token buffers until connect.
+router.get('/documents/refresh-progress', (req, res) => {
+    const token = req.query.token;
+    if (!token || typeof token !== 'string' || token.length > 160) {
+        return res.status(400).json({
+            success: false,
+            error: 'Invalid or missing token'
+        });
+    }
+    inboundRefreshProgress.attachSse(req, res, token);
+});
+
 // Refresh documents endpoint - Force refresh from LHDN API
 router.post('/documents/refresh', async (req, res) => {
+    const progressToken =
+        typeof req.body?.progressToken === 'string' && req.body.progressToken.length <= 160
+            ? req.body.progressToken
+            : null;
+
+    const pushProgress =
+        progressToken &&
+        ((msg, level = 'info') => {
+            inboundRefreshProgress.push(progressToken, msg, level);
+        });
+
     try {
         // Generate a unique request ID for tracking
         const requestId = `refresh-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
         console.log(`[${requestId}] Starting document refresh from LHDN API`);
+        if (pushProgress) {
+            pushProgress(`[${requestId}] Starting manual refresh from LHDN API`);
+        }
 
         // Clear cache for documents
         cache.del('documents_recent');
@@ -2722,10 +2873,13 @@ router.post('/documents/refresh', async (req, res) => {
 
         // Force fetch from API by setting forceRefresh flag
         req.query.forceRefresh = 'true';
-        const apiData = await fetchRecentDocuments(req);
+        const apiData = await fetchRecentDocuments(req, { onProgress: pushProgress || undefined });
 
-        // Save to database
-        await saveInboundStatus(apiData);
+        // Save to database (second pass; main persist already ran inside fetch for API path)
+        if (pushProgress) {
+            inboundRefreshProgress.push(progressToken, 'Final database verification pass...');
+        }
+        await saveInboundStatus(apiData, req);
 
         // Log success
         await LoggingService.log({
@@ -2743,6 +2897,13 @@ router.post('/documents/refresh', async (req, res) => {
             }
         });
 
+        if (progressToken) {
+            inboundRefreshProgress.complete(progressToken, {
+                count: apiData?.result?.length || 0,
+                requestId
+            });
+        }
+
         res.json({
             success: true,
             message: 'Successfully refreshed documents from LHDN',
@@ -2751,6 +2912,10 @@ router.post('/documents/refresh', async (req, res) => {
         });
     } catch (error) {
         console.error('Error refreshing documents from LHDN API:', error);
+
+        if (progressToken) {
+            inboundRefreshProgress.fail(progressToken, error.message || 'Refresh failed');
+        }
 
         // Log error
         await LoggingService.log({
@@ -4097,7 +4262,8 @@ router.post('/documents/refresh', async (req, res) => {
                                     data: {
                                         issuerName: supplierName,
                                         last_sync_date: new Date()
-                                    }
+                                    },
+                                    select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS
                                 });
                                 updatedCount++;
                                 console.log(`Updated issuerName to "${supplierName}" for UUID: ${doc.uuid}`);
@@ -4126,7 +4292,8 @@ router.post('/documents/refresh', async (req, res) => {
                                             data: {
                                                 issuerName: parsedSupplierName,
                                                 last_sync_date: new Date()
-                                            }
+                                            },
+                                            select: WP_INBOUND_STATUS_OMIT_AUDIT_COLUMNS
                                         });
                                         updatedCount++;
                                         console.log(`Updated issuerName to "${parsedSupplierName}" from raw data for UUID: ${doc.uuid}`);
